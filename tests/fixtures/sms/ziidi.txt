@@ -23,3 +23,8 @@ You have successfully withdrawn Ksh. 10.00 of transaction code UKD8X1XC7P. Your 
 # expect: {"kind":"ziidi.withdrawn","reference":"UKF8X24CHK","amount_minor":10000,"balance_after_minor":21872}
 You have successfully withdrawn Ksh. 100.00 of transaction code UKF8X24CHK. Your ZIIDI balance is Ksh. 218.72.
 ---
+# sender: ZIIDI
+# received: 2026-11-27T23:42:38+03:00
+# expect: {"result":"ignored","reason":"insufficient_funds"}
+Failed. You have insufficient balance in your M-PESA Business account.
+---

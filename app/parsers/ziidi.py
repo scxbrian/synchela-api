@@ -5,7 +5,9 @@ from datetime import datetime
 
 from app.core.clock import NAIROBI
 from app.parsers.common import AMOUNT, to_minor
-from app.parsers.types import Parsed, ParseResult, Unrecognised
+from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
+
+_INSUFFICIENT = re.compile(r"^Failed\. You have insufficient balance in your M-PESA", re.I)
 
 _PATTERN = re.compile(
     r"^You have successfully (?P<verb>invested|withdrawn) Ksh\. ?(?P<amt>" + AMOUNT + r")"
@@ -15,6 +17,8 @@ _PATTERN = re.compile(
 
 
 def parse(text: str, received_at: datetime) -> ParseResult:
+    if _INSUFFICIENT.match(text):
+        return Ignored("insufficient_funds")
     m = _PATTERN.match(text)
     if not m:
         return Unrecognised("ziidi_unknown_format")
