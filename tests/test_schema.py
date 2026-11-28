@@ -253,3 +253,88 @@ def test_an_account_identifier_is_unique_per_user_and_provider(db, world):
     db.execute(sql, {"u": world["user"], "a": world["bank"]})
     with pytest.raises(IntegrityError):
         db.execute(sql, {"u": world["user"], "a": world["mpesa"]})
+
+# ---- 0003 invariants: recategorisation, counterparty locks, zero-retention & account purge ----
+def test_expense_entry_can_be_recategorised_between_categories(db, world):
+    dining = make_account(db, world["user"], "Food & Dining", "expense")
+    tx = post(db, world["user"], world["groceries"], world["mpesa"], 500)
+    db.execute(
+        text(
+            "UPDATE entries SET ledger_account_id = :new"
+            " WHERE transaction_id = :tx AND ledger_account_id = :old"
+        ),
+        {"new": dining, "tx": tx, "old": world["groceries"]},
+    )
+    settle(db)
+
+
+def test_entry_cannot_be_moved_between_category_and_asset_account(db, world):
+    tx = post(db, world["user"], world["groceries"], world["mpesa"], 500)
+    with pytest.raises(IntegrityError, match="append-only"):
+        db.execute(
+            text(
+                "UPDATE entries SET ledger_account_id = :asset"
+                " WHERE transaction_id = :tx AND ledger_account_id = :cat"
+            ),
+            {"asset": world["mpesa"], "tx": tx, "cat": world["groceries"]},
+        )
+
+
+def test_counterparty_fields_can_be_set_once_and_never_changed(db, world):
+    tx = make_tx(db, world["user"])
+    db.execute(
+        text("UPDATE transactions SET counterparty_name = 'NAIVAS', counterparty_ref = '12345' WHERE id = :t"),
+        {"t": tx},
+    )
+    with pytest.raises(IntegrityError, match="already set"):
+        with db.begin_nested():
+            db.execute(text("UPDATE transactions SET counterparty_name = 'OTHER' WHERE id = :t"), {"t": tx})
+    with pytest.raises(IntegrityError, match="already set"):
+        with db.begin_nested():
+            db.execute(text("UPDATE transactions SET counterparty_ref = '99999' WHERE id = :t"), {"t": tx})
+
+
+def test_purged_source_message_allows_null_body(db, world):
+    db.execute(
+        text(
+            "INSERT INTO source_messages (user_id, sender, body, body_sha256, received_at,"
+            " parse_status, parser_version, purged_at)"
+            " VALUES (:u, 'MPESA', NULL, :h, :at, 'parsed', '1', now())"
+        ),
+        {"u": world["user"], "h": "c" * 64, "at": NOON},
+    )
+
+
+def test_purge_user_account_deletes_one_user_atomically(db, world):
+    other = make_user(db, "keep@example.com")
+    other_wallet = make_account(db, other, "M-Pesa", "asset", "mpesa")
+    other_cat = make_account(db, other, "Groceries", "expense")
+    post(db, other, other_cat, other_wallet, 1_000)
+
+    tx = post(db, world["user"], world["groceries"], world["mpesa"], 500)
+    entry_id = db.execute(
+        text("SELECT id FROM entries WHERE transaction_id = :t AND ledger_account_id = :a"),
+        {"t": tx, "a": world["groceries"]},
+    ).scalar_one()
+    db.execute(
+        text(
+            "INSERT INTO category_audit_log (user_id, entry_id, old_account_id, new_account_id, changed_by)"
+            " VALUES (:u, :e, :a, :a, 'user')"
+        ),
+        {"u": world["user"], "e": entry_id, "a": world["groceries"]},
+    )
+    db.execute(
+        text("INSERT INTO api_tokens (user_id, name, token_hash, scope) VALUES (:u, 'Phone', :h, 'mobile')"),
+        {"u": world["user"], "h": "d" * 64},
+    )
+
+    db.execute(text("SELECT purge_user_account(:u)"), {"u": world["user"]})
+
+    assert db.execute(text("SELECT count(*) FROM users WHERE id = :u"), {"u": world["user"]}).scalar_one() == 0
+    assert db.execute(text("SELECT count(*) FROM entries WHERE user_id = :u"), {"u": world["user"]}).scalar_one() == 0
+    assert db.execute(text("SELECT count(*) FROM transactions WHERE user_id = :u"), {"u": world["user"]}).scalar_one() == 0
+    assert db.execute(text("SELECT count(*) FROM entries WHERE user_id = :o"), {"o": other}).scalar_one() == 2
+
+    # Normal delete protection remains active outside purge_user_account
+    with pytest.raises(IntegrityError, match="append-only"):
+        db.execute(text("DELETE FROM entries WHERE user_id = :o"), {"o": other})

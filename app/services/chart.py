@@ -22,6 +22,20 @@ UNCATEGORISED_INCOME = "Uncategorised Income"
 FEES = "Fees"
 AIRTIME = "Airtime & Data"
 
+STANDARD_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("Food & Dining", "expense"),
+    ("Transport & Fuel", "expense"),
+    ("Rent & Housing", "expense"),
+    ("Utilities", "expense"),
+    ("Family & Support", "expense"),
+    ("Health", "expense"),
+    ("Shopping", "expense"),
+    ("Entertainment", "expense"),
+    ("Savings & Investments", "expense"),
+    ("Salary & Income", "income"),
+    ("Side Hustle", "income"),
+)
+
 _FIND = text("SELECT id FROM ledger_accounts WHERE user_id = :u AND kind = :k AND name = :n")
 _CREATE = text(
     "INSERT INTO ledger_accounts (user_id, name, kind, subtype) VALUES (:u, :n, :k, :s)"
@@ -36,6 +50,11 @@ def get_or_create_account(db: Any, user_id: UUID, name: str, kind: str, subtype:
         return found
     db.execute(_CREATE, {**params, "s": subtype})  # DO NOTHING: a concurrent request may have won
     return db.execute(_FIND, params).scalar_one()
+
+
+def seed_default_categories(db: Any, user_id: UUID) -> None:
+    for name, kind in STANDARD_CATEGORIES:
+        get_or_create_account(db, user_id, name, kind)
 
 
 def provider_name(provider: str) -> str:

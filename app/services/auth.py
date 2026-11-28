@@ -14,6 +14,8 @@ from sqlalchemy import text
 
 from app.core import security
 from app.core.errors import TooManyRequests, Unauthorized
+from app.services import chart
+
 
 SESSION_IDLE = timedelta(days=14)  # signed out after this long without use
 SESSION_MAX = timedelta(days=90)  # and never stays signed in longer than this
@@ -43,11 +45,12 @@ def create_user(db: Any, email: str, display_name: str, password: str) -> UUID:
     if not display_name.strip():
         raise ValueError("Enter a name.")
     security.validate_password(password, email)
-    return db.execute(
+    user_id = db.execute(
         text("INSERT INTO users (email, display_name, password_hash) VALUES (:e, :n, :h) RETURNING id"),
         {"e": email, "n": display_name.strip(), "h": security.hash_password(password)},
     ).scalar_one()
-
+    chart.seed_default_categories(db, user_id)
+    return user_id
 
 def revoke_all_sessions(db: Any, user_id: UUID) -> int:
     result = db.execute(

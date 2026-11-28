@@ -37,28 +37,43 @@ def _json(value: Any) -> str:
 
 def _store_message(db, user_id, sender, body, digest, received_at, status, reason, parsed) -> UUID | None:
     """Returns the new row's id, or None when this exact message was already stored."""
+    purge_now = status == "ignored"
     return db.execute(
         text(
             "INSERT INTO source_messages (user_id, sender, body, body_sha256, received_at, parse_status,"
-            " parse_reason, parser_version, parsed)"
-            " VALUES (:u, :s, :b, :h, :at, :st, :r, :v, CAST(:p AS jsonb))"
+            " parse_reason, parser_version, parsed, purged_at)"
+            " VALUES (:u, :s, :b, :h, :at, :st, :r, :v, CAST(:p AS jsonb),"
+            " CASE WHEN :purge THEN now() ELSE NULL END)"
             " ON CONFLICT (user_id, body_sha256, received_at) DO NOTHING RETURNING id"
         ),
-        {"u": user_id, "s": sender, "b": body, "h": digest, "at": received_at, "st": status,
-         "r": reason, "v": PARSER_VERSION, "p": _json(asdict(parsed)) if parsed else None},
+        {
+            "u": user_id,
+            "s": sender,
+            "b": None if purge_now else body,
+            "h": digest,
+            "at": received_at,
+            "st": status,
+            "r": reason,
+            "v": PARSER_VERSION,
+            "p": _json(asdict(parsed)) if parsed else None,
+            "purge": purge_now,
+        },
     ).scalar_one_or_none()
 
 
 def _flag_for_review(db, message_id: UUID, reason: str) -> None:
     db.execute(
-        text("UPDATE source_messages SET parse_status = 'unrecognised', parse_reason = :r WHERE id = :m"),
+        text(
+            "UPDATE source_messages SET parse_status = 'unrecognised', parse_reason = :r, purged_at = NULL"
+            " WHERE id = :m"
+        ),
         {"r": reason, "m": message_id},
     )
 
 
 def _link(db, message_id: UUID, transaction_id: UUID) -> None:
     db.execute(
-        text("UPDATE source_messages SET transaction_id = :t WHERE id = :m"),
+        text("UPDATE source_messages SET transaction_id = :t, body = NULL, purged_at = now() WHERE id = :m"),
         {"t": transaction_id, "m": message_id},
     )
 
@@ -76,12 +91,21 @@ def _post(db, user_id: UUID, parsed: Parsed, plan: Plan) -> tuple[UUID, bool]:
     belonged to a transaction, whose id is returned instead."""
     new_id = db.execute(
         text(
-            "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source, external_ref)"
-            " VALUES (:u, :at, :k, :t, :n, 'sms', :ref)"
+            "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source, external_ref,"
+            " counterparty_name, counterparty_ref)"
+            " VALUES (:u, :at, :k, :t, :n, 'sms', :ref, :cname, :cref)"
             " ON CONFLICT (user_id, external_ref) WHERE external_ref IS NOT NULL DO NOTHING RETURNING id"
         ),
-        {"u": user_id, "at": parsed.occurred_at, "k": plan.kind, "t": plan.title, "n": plan.note,
-         "ref": parsed.reference},
+        {
+            "u": user_id,
+            "at": parsed.occurred_at,
+            "k": plan.kind,
+            "t": plan.title,
+            "n": plan.note,
+            "ref": parsed.reference,
+            "cname": parsed.counterparty,
+            "cref": parsed.counterparty_ref,
+        },
     ).scalar_one_or_none()
 
     if new_id is None:
@@ -106,7 +130,7 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
     if isinstance(result, Ignored) and not result.store_raw:
         return Outcome("discarded", reason=result.reason)
 
-        # Only senders we know are ever kept. A message from anyone else (a friend, family) is not
+    # Only senders we know are ever kept. A message from anyone else (a friend, family) is not
     # financial data and must never land in the message log, even if a phone is set to forward
     # everything. Like a login code, it is acknowledged and dropped.
     if isinstance(result, Unrecognised) and result.reason == "unknown_sender":
