@@ -1,0 +1,328 @@
+"""Ledger write operations: manual transactions, category reassignment, accounts, and account purge.
+
+Every function runs inside the caller's database transaction and never calls commit(), keeping
+writes atomic and aligned with PostgreSQL's append-only ledger triggers.
+"""
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from app.services import chart, ledger_view
+from app.services.ledger_view import HOLDING_KINDS, Entry
+
+
+class LedgerWriteError(ValueError):
+    """Domain validation error for manual ledger writes."""
+
+
+class NotFoundError(LookupError):
+    """Requested transaction or account does not exist for this user."""
+
+
+_PROTECTED_ACCOUNTS = {
+    chart.UNCATEGORISED,
+    chart.UNCATEGORISED_INCOME,
+    chart.FEES,
+}
+
+
+def _fetch_account(db: Any, user_id: UUID, account_id: UUID) -> tuple[UUID, str, str, datetime | None]:
+    row = db.execute(
+        text(
+            "SELECT id, name, kind, archived_at FROM ledger_accounts"
+            " WHERE id = :a AND user_id = :u"
+        ),
+        {"a": account_id, "u": user_id},
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError("Account not found.")
+    return row.id, row.name, row.kind, row.archived_at
+
+
+def _load_transaction_dict(db: Any, user_id: UUID, transaction_id: UUID) -> dict[str, Any]:
+    head = db.execute(
+        text(
+            "SELECT id, occurred_on, kind, title, note, source, counterparty_name, counterparty_ref"
+            " FROM transactions WHERE id = :t AND user_id = :u"
+        ),
+        {"t": transaction_id, "u": user_id},
+    ).one_or_none()
+    if head is None:
+        raise NotFoundError("Transaction not found.")
+
+    entries = [
+        Entry(row.id, row.name, row.kind, int(row.amount_minor))
+        for row in db.execute(
+            text(
+                "SELECT a.id, a.name, a.kind, e.amount_minor FROM entries e"
+                " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+                " WHERE e.transaction_id = :t AND e.user_id = :u"
+            ),
+            {"t": transaction_id, "u": user_id},
+        )
+    ]
+    return {
+        "id": str(head.id),
+        "occurred_on": head.occurred_on.isoformat(),
+        "kind": head.kind,
+        "title": head.title,
+        "note": head.note,
+        "counterparty_name": head.counterparty_name,
+        "counterparty_ref": head.counterparty_ref,
+        **ledger_view.describe(head.kind, entries),
+        "source": head.source,
+    }
+
+
+def create_manual_transaction(
+    db: Any,
+    user_id: UUID,
+    *,
+    kind: str,
+    title: str,
+    amount_minor: int,
+    occurred_at: datetime,
+    account_id: UUID,
+    category_id: UUID | None = None,
+    to_account_id: UUID | None = None,
+    fee_minor: int = 0,
+    note: str | None = None,
+) -> dict[str, Any]:
+    clean_title = title.strip()
+    if not clean_title:
+        raise LedgerWriteError("Title is required.")
+    if amount_minor <= 0:
+        raise LedgerWriteError("Amount must be greater than zero.")
+    if fee_minor < 0:
+        raise LedgerWriteError("Fee cannot be negative.")
+    if kind not in ("expense", "income", "transfer"):
+        raise LedgerWriteError("Kind must be expense, income, or transfer.")
+
+    _, _, src_kind, src_archived = _fetch_account(db, user_id, account_id)
+    if src_archived is not None:
+        raise LedgerWriteError("Source account is archived.")
+    if src_kind not in HOLDING_KINDS:
+        raise LedgerWriteError("Source account must be a wallet, bank, MMF, or liability account.")
+
+    entries: list[tuple[UUID, int]] = []
+
+    if kind == "expense":
+        if category_id is None:
+            cat_id = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED, "expense")
+        else:
+            cat_id, _, cat_kind, cat_archived = _fetch_account(db, user_id, category_id)
+            if cat_archived is not None:
+                raise LedgerWriteError("Category is archived.")
+            if cat_kind != "expense":
+                raise LedgerWriteError("Expense transactions require an expense category.")
+        entries.append((account_id, -(amount_minor + fee_minor)))
+        entries.append((cat_id, amount_minor))
+        if fee_minor > 0:
+            fees_id = chart.get_or_create_account(db, user_id, chart.FEES, "expense")
+            entries.append((fees_id, fee_minor))
+
+    elif kind == "income":
+        if fee_minor != 0:
+            raise LedgerWriteError("Income transactions do not support fee_minor.")
+        if category_id is None:
+            cat_id = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED_INCOME, "income")
+        else:
+            cat_id, _, cat_kind, cat_archived = _fetch_account(db, user_id, category_id)
+            if cat_archived is not None:
+                raise LedgerWriteError("Category is archived.")
+            if cat_kind != "income":
+                raise LedgerWriteError("Income transactions require an income category.")
+        entries.append((account_id, amount_minor))
+        entries.append((cat_id, -amount_minor))
+
+    else:  # transfer
+        if fee_minor != 0:
+            raise LedgerWriteError("Transfers do not support fee_minor.")
+        if to_account_id is None:
+            raise LedgerWriteError("Transfers require a destination account.")
+        if to_account_id == account_id:
+            raise LedgerWriteError("Source and destination accounts must be different.")
+        _, _, dst_kind, dst_archived = _fetch_account(db, user_id, to_account_id)
+        if dst_archived is not None:
+            raise LedgerWriteError("Destination account is archived.")
+        if dst_kind not in HOLDING_KINDS:
+            raise LedgerWriteError("Destination account must be a wallet, bank, MMF, or liability account.")
+        entries.append((account_id, -amount_minor))
+        entries.append((to_account_id, amount_minor))
+
+    clean_note = note.strip() if note and note.strip() else None
+    tx_id = db.execute(
+        text(
+            "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source)"
+            " VALUES (:u, :at, :k, :t, :n, 'manual') RETURNING id"
+        ),
+        {"u": user_id, "at": occurred_at, "k": kind, "t": clean_title, "n": clean_note},
+    ).scalar_one()
+
+    db.execute(
+        text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+        [{"u": user_id, "t": tx_id, "a": acct, "m": amt} for acct, amt in entries],
+    )
+    return _load_transaction_dict(db, user_id, tx_id)
+
+
+def recategorise_transaction(
+    db: Any,
+    user_id: UUID,
+    transaction_id: UUID,
+    new_category_id: UUID,
+    *,
+    changed_by: str = "user",
+) -> dict[str, Any]:
+    tx = db.execute(
+        text("SELECT id, kind FROM transactions WHERE id = :t AND user_id = :u"),
+        {"t": transaction_id, "u": user_id},
+    ).one_or_none()
+    if tx is None:
+        raise NotFoundError("Transaction not found.")
+    if tx.kind not in ("expense", "income"):
+        raise LedgerWriteError("Only expense and income transactions can be recategorised.")
+
+    target_id, _, target_kind, target_archived = _fetch_account(db, user_id, new_category_id)
+    if target_archived is not None:
+        raise LedgerWriteError("Target category is archived.")
+    if target_kind != tx.kind:
+        raise LedgerWriteError(f"A {tx.kind} transaction requires a {tx.kind} category.")
+
+    cat_entries = db.execute(
+        text(
+            "SELECT e.id AS entry_id, a.id AS account_id, a.name AS account_name, e.amount_minor"
+            " FROM entries e JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " WHERE e.transaction_id = :t AND e.user_id = :u AND a.kind = :k"
+        ),
+        {"t": transaction_id, "u": user_id, "k": tx.kind},
+    ).all()
+    if not cat_entries:
+        raise LedgerWriteError("Transaction has no category entry to update.")
+
+    if tx.kind == "expense":
+        non_fee = [r for r in cat_entries if r.account_name != chart.FEES] or cat_entries
+        target_entry = max(non_fee, key=lambda r: int(r.amount_minor))
+    else:
+        target_entry = min(cat_entries, key=lambda r: int(r.amount_minor))
+
+    if target_entry.account_id != target_id:
+        db.execute(
+            text("UPDATE entries SET ledger_account_id = :new WHERE id = :e AND user_id = :u"),
+            {"new": target_id, "e": target_entry.entry_id, "u": user_id},
+        )
+        db.execute(
+            text(
+                "INSERT INTO category_audit_log (user_id, entry_id, old_account_id, new_account_id, changed_by)"
+                " VALUES (:u, :e, :old, :new, :by)"
+            ),
+            {
+                "u": user_id,
+                "e": target_entry.entry_id,
+                "old": target_entry.account_id,
+                "new": target_id,
+                "by": changed_by,
+            },
+        )
+
+    return _load_transaction_dict(db, user_id, transaction_id)
+
+
+def update_transaction_meta(
+    db: Any,
+    user_id: UUID,
+    transaction_id: UUID,
+    *,
+    title: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    row = db.execute(
+        text("SELECT title, note FROM transactions WHERE id = :t AND user_id = :u"),
+        {"t": transaction_id, "u": user_id},
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError("Transaction not found.")
+
+    new_title = row.title
+    if title is not None:
+        clean = title.strip()
+        if not clean:
+            raise LedgerWriteError("Title cannot be blank.")
+        new_title = clean
+
+    new_note = row.note if note is None else (note.strip() or None)
+    db.execute(
+        text("UPDATE transactions SET title = :t, note = :n WHERE id = :id AND user_id = :u"),
+        {"t": new_title, "n": new_note, "id": transaction_id, "u": user_id},
+    )
+    return _load_transaction_dict(db, user_id, transaction_id)
+
+
+def create_account(
+    db: Any,
+    user_id: UUID,
+    *,
+    name: str,
+    kind: str,
+    subtype: str | None = None,
+) -> dict[str, Any]:
+    clean_name = name.strip()
+    if not clean_name:
+        raise LedgerWriteError("Account name is required.")
+    if kind not in ("asset", "liability", "expense", "income"):
+        raise LedgerWriteError("Kind must be asset, liability, expense, or income.")
+
+    clean_subtype = subtype.strip().lower() if subtype and subtype.strip() else None
+    if kind in HOLDING_KINDS and clean_subtype not in (None, "cash", "mpesa", "bank", "mmf", "card", "loan"):
+        raise LedgerWriteError("Invalid account subtype.")
+    if kind not in HOLDING_KINDS and clean_subtype is not None:
+        raise LedgerWriteError("Only asset and liability accounts may have a subtype.")
+
+    try:
+        with db.begin_nested():
+            row = db.execute(
+                text(
+                    "INSERT INTO ledger_accounts (user_id, name, kind, subtype)"
+                    " VALUES (:u, :n, :k, :s) RETURNING id, name, kind, subtype, archived_at"
+                ),
+                {"u": user_id, "n": clean_name, "k": kind, "s": clean_subtype},
+            ).one()
+    except IntegrityError as exc:
+        raise LedgerWriteError(f"An account named {clean_name!r} already exists in {kind}.") from exc
+
+    return {
+        "id": str(row.id),
+        "name": row.name,
+        "kind": row.kind,
+        "subtype": row.subtype,
+        "archived": row.archived_at is not None,
+    }
+
+
+def archive_account(db: Any, user_id: UUID, account_id: UUID) -> dict[str, Any]:
+    acct_id, name, kind, _ = _fetch_account(db, user_id, account_id)
+    if name in _PROTECTED_ACCOUNTS:
+        raise LedgerWriteError(f"{name} is a built-in account and cannot be archived.")
+
+    row = db.execute(
+        text(
+            "UPDATE ledger_accounts SET archived_at = COALESCE(archived_at, now())"
+            " WHERE id = :a AND user_id = :u RETURNING id, name, kind, subtype, archived_at"
+        ),
+        {"a": acct_id, "u": user_id},
+    ).one()
+    return {
+        "id": str(row.id),
+        "name": row.name,
+        "kind": row.kind,
+        "subtype": row.subtype,
+        "archived": row.archived_at is not None,
+    }
+
+
+def delete_user_account(db: Any, user_id: UUID) -> None:
+    db.execute(text("SELECT purge_user_account(:u)"), {"u": user_id})

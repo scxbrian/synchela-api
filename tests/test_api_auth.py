@@ -21,7 +21,10 @@ def make_client(session, monkeypatch):
     """Builds an app bound to the test database session, optionally with other settings."""
 
     def build(env: dict | None = None, base_url: str = "http://testserver") -> TestClient:
-        for key, value in (env or {}).items():
+        env = env or {}
+        if "COOKIE_SECURE" not in env:
+            monkeypatch.delenv("COOKIE_SECURE", raising=False)
+        for key, value in env.items():
             monkeypatch.setenv(key, value)
         get_settings.cache_clear()
         app = create_app()
@@ -30,7 +33,6 @@ def make_client(session, monkeypatch):
 
     yield build
     get_settings.cache_clear()
-
 
 @pytest.fixture
 def user(session):

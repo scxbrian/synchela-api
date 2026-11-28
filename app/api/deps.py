@@ -16,14 +16,24 @@ class OriginNotAllowed(Forbidden):
     code = "origin_not_allowed"
 
 
+def _bearer_token(request: Request) -> str | None:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and token.strip():
+        return token.strip()
+    return None
+
+
 def require_allowed_origin(request: Request) -> None:
     """CSRF defence for browser requests that change data.
 
     The session cookie is SameSite=Lax, which already stops most cross-site posts. This
-    second layer checks the Origin header the browser attaches. In production an empty
-    APP_ORIGINS refuses everything, so a missing setting fails closed, not open.
+    second layer checks the Origin header the browser attaches. Native mobile requests
+    authenticate via Authorization: Bearer rather than cookies and are exempt from Origin
+    checks. In production an empty APP_ORIGINS refuses everything else, failing closed.
     """
     if request.method in SAFE_METHODS:
+        return
+    if _bearer_token(request) is not None:
         return
     settings = get_settings()
     allowed = settings.app_origin_list
@@ -56,19 +66,32 @@ def clear_session_cookie(response: Response) -> None:
 
 
 def current_user(request: Request, db: Session = Depends(get_db)) -> AuthUser:
-    token = request.cookies.get(get_settings().session_cookie_name)
-    user = auth.authenticate_session(db, token) if token else None
-    if user is None:
-        raise Unauthorized("Sign in required.")
-    db.commit()  # persists the occasional "last seen" update
-    return user
+    cookie_token = request.cookies.get(get_settings().session_cookie_name)
+    if cookie_token:
+        user = auth.authenticate_session(db, cookie_token)
+        if user is not None:
+            db.commit()  # persists the occasional "last seen" update
+            return user
+
+    bearer = _bearer_token(request)
+    if bearer:
+        user = auth.authenticate_api_token(db, bearer, "mobile")
+        if user is not None:
+            db.commit()
+            return user
+
+    raise Unauthorized("Sign in required.")
 
 
 def ingest_user(request: Request, db: Session = Depends(get_db)) -> AuthUser:
-    """Authenticates the phone's forwarder by its bearer token. Cookies are never accepted here."""
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    user = auth.authenticate_api_token(db, token.strip(), "ingest") if scheme.lower() == "bearer" and token else None
+    """Authenticates the phone's forwarder or mobile app by bearer token. Cookies are never accepted."""
+    bearer = _bearer_token(request)
+    user = None
+    if bearer:
+        user = auth.authenticate_api_token(db, bearer, "ingest") or auth.authenticate_api_token(
+            db, bearer, "mobile"
+        )
     if user is None:
-        raise Unauthorized("A valid ingest token is required.")
+        raise Unauthorized("A valid ingest or mobile token is required.")
     db.commit()
     return user
