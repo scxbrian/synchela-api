@@ -1,16 +1,20 @@
-from fastapi import APIRouter, Depends
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
 
-from app.api.deps import ingest_user
+from app.api.deps import current_user, ingest_user, require_allowed_origin
 from app.core.db import get_db
+from app.core.errors import AppError
 from app.schemas.ingest import SmsIn
 from app.services.auth import AuthUser
 from app.services.intake import ingest_sms
+from app.services.statement_parser import StatementParseError, import_pdf_statement
 
-router = APIRouter(prefix="/ingest", tags=["ingest"])
+router = APIRouter(tags=["ingest"])
 
 
-@router.post("/sms")
+@router.post("/ingest/sms")
 def ingest(body: SmsIn, user: AuthUser = Depends(ingest_user), db: Session = Depends(get_db)) -> dict:
     """Called by the phone's SMS forwarder. Every handled message answers 200, even duplicates
     and ones ignored on purpose, so the forwarder never retries something we already dealt with."""
@@ -20,4 +24,38 @@ def ingest(body: SmsIn, user: AuthUser = Depends(ingest_user), db: Session = Dep
         "status": outcome.status,
         "transaction_id": str(outcome.transaction_id) if outcome.transaction_id else None,
         "reason": outcome.reason,
+    }
+
+
+@router.post("/import/statement", status_code=201, dependencies=[Depends(require_allowed_origin)])
+async def import_statement(
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+    account_id: UUID | None = Form(default=None),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Zero-retention PDF statement import for M-Pesa and Kenyan bank statements."""
+    pdf_bytes = await file.read()
+    try:
+        summary = import_pdf_statement(
+            db,
+            user.id,
+            pdf_bytes,
+            password=password or None,
+            account_id=account_id,
+        )
+    except StatementParseError as exc:
+        raise AppError(str(exc)) from exc
+
+    db.commit()
+    return {
+        "provider": summary.provider,
+        "account_id": summary.account_id,
+        "account_name": summary.account_name,
+        "parsed_rows": summary.parsed_rows,
+        "imported": summary.imported,
+        "duplicates_skipped": summary.duplicates_skipped,
+        "failed_rows": summary.failed_rows,
+        "latest_balance_minor": summary.latest_balance_minor,
     }
