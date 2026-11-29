@@ -19,6 +19,7 @@ from app.services import chart
 
 NAIROBI = ZoneInfo("Africa/Nairobi")
 MAX_BYTES = 10 * 1024 * 1024
+BATCH_SIZE = 500
 _MONEY = re.compile(r"^-?\d{1,3}(?:,\d{3})*(?:\.\d{2})$|^-?\d+(?:\.\d{2})$")
 _MPESA_RE = re.compile(r"^([A-Z0-9]{10})\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$")
 _BANK_RE = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\s+(.*)$")
@@ -99,6 +100,8 @@ def _split_trailing_money(tokens: list[str]) -> tuple[list[str], list[tuple[str,
 
 def _mpesa_meta(details: str) -> tuple[str, str | None, bool]:
     clean = re.sub(r"\s+", " ", details).strip()
+    if not clean:
+        return "M-Pesa Transaction", None, False
     if "ziidi" in clean.lower():
         return "Ziidi MMF Transfer", "Ziidi", True
     if clean.lower().startswith("airtime purchase"):
@@ -106,8 +109,9 @@ def _mpesa_meta(details: str) -> tuple[str, str | None, bool]:
     for pat, prefix in _TITLE_RULES:
         m = re.match(pat, clean, re.I)
         if m:
-            target = re.sub(r"\s+-\s+\d+.*$|\s+Acc\..*$", "", m.group(1), flags=re.I).strip()
-            return (f"{prefix}{target}"[:180], target[:120], False)
+            target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", m.group(1), flags=re.I).strip()
+            title = f"{prefix}{target}".strip() if target else clean
+            return (title or clean)[:180], (target[:120] or None), False
     return clean[:180], None, False
 
 
@@ -201,32 +205,54 @@ def import_pdf_statement(db: Any, user_id: UUID, pdf_bytes: bytes, *, password: 
     inc_uncat = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED_INCOME, "income")
     fees_acct = chart.get_or_create_account(db, user_id, chart.FEES, "expense")
     air_acct = chart.get_or_create_account(db, user_id, chart.AIRTIME, "expense")
+    z_id = chart.provider_account(db, user_id, "ziidi") if provider == "mpesa" else None
 
-    imported = dupes = 0
+    imported = dupes = failed = 0
+    pending_entries: list[dict[str, Any]] = []
+
     for r in parsed_rows:
-        if r.kind == "transfer" and (r.counterparty or "").lower() == "ziidi":
-            z_id = chart.provider_account(db, user_id, "ziidi")
-            to_ziidi = "to ziidi" in (r.note or r.title).lower() or "invest" in (r.note or r.title).lower()
+        if r.amount_minor <= 0:
+            failed += 1
+            continue
+
+        safe_title = (r.title or r.note or "M-Pesa Transaction").strip()[:180] or "M-Pesa Transaction"
+
+        if r.kind == "transfer" and (r.counterparty or "").lower() == "ziidi" and z_id is not None:
+            to_ziidi = "to ziidi" in (r.note or safe_title).lower() or "invest" in (r.note or safe_title).lower()
             entries, tx_kind = ([(acct_id, -r.amount_minor), (z_id, r.amount_minor)] if to_ziidi else [(z_id, -r.amount_minor), (acct_id, r.amount_minor)]), "transfer"
         elif r.kind == "fee":
             entries, tx_kind = [(acct_id, -r.amount_minor), (fees_acct, r.amount_minor)], "expense"
         elif r.kind == "income":
             entries, tx_kind = [(acct_id, r.amount_minor), (inc_uncat, -r.amount_minor)], "income"
         else:
-            entries, tx_kind = [(acct_id, -r.amount_minor), (air_acct if r.title == "Airtime" else exp_uncat, r.amount_minor)], "expense"
+            entries, tx_kind = [(acct_id, -r.amount_minor), (air_acct if safe_title == "Airtime" else exp_uncat, r.amount_minor)], "expense"
 
         tx_id = db.execute(
             text("INSERT INTO transactions (user_id, occurred_at, kind, title, note, source, external_ref, counterparty_name)"
                  " VALUES (:u, :at, :k, :t, :n, 'import', :ref, :cn)"
                  " ON CONFLICT (user_id, external_ref) WHERE external_ref IS NOT NULL DO NOTHING RETURNING id"),
-            {"u": user_id, "at": r.occurred_at, "k": tx_kind, "t": r.title, "n": r.note, "ref": r.reference, "cn": r.counterparty},
+            {"u": user_id, "at": r.occurred_at, "k": tx_kind, "t": safe_title, "n": r.note, "ref": r.reference, "cn": r.counterparty},
         ).scalar_one_or_none()
         if tx_id is None:
             dupes += 1
             continue
-        db.execute(text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
-                   [{"u": user_id, "t": tx_id, "a": a, "m": amt} for a, amt in entries])
+
+        for a, amt in entries:
+            pending_entries.append({"u": user_id, "t": tx_id, "a": a, "m": amt})
         imported += 1
 
+        if len(pending_entries) >= BATCH_SIZE * 2:
+            db.execute(
+                text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+                pending_entries,
+            )
+            pending_entries.clear()
+
+    if pending_entries:
+        db.execute(
+            text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+            pending_entries,
+        )
+
     latest_bal = next((r.balance_minor for r in parsed_rows if r.balance_minor is not None), None)
-    return ImportSummary(provider, str(acct_id), acct_name, len(parsed_rows), imported, dupes, 0, latest_bal)
+    return ImportSummary(provider, str(acct_id), acct_name, len(parsed_rows), imported, dupes, failed, latest_bal)
