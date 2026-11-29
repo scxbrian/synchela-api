@@ -277,7 +277,7 @@ def create_account(
         raise LedgerWriteError("Kind must be asset, liability, expense, or income.")
 
     clean_subtype = subtype.strip().lower() if subtype and subtype.strip() else None
-    if kind in HOLDING_KINDS and clean_subtype not in (None, "cash", "mpesa", "bank", "mmf", "card", "loan"):
+    if kind in HOLDING_KINDS and clean_subtype not in (None, "cash", "mpesa", "bank", "mmf", "savings", "card", "loan"):
         raise LedgerWriteError("Invalid account subtype.")
     if kind not in HOLDING_KINDS and clean_subtype is not None:
         raise LedgerWriteError("Only asset and liability accounts may have a subtype.")

@@ -1,7 +1,7 @@
-"""Balance reconciliation: retroactive opening balances and mismatch checks."""
+"""Balance reconciliation: retroactive opening balances, target-balance anchoring, and mismatch checks."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -46,19 +46,27 @@ def _has_opening_transaction(db: Any, user_id: UUID, account_id: UUID) -> bool:
     )
 
 
-def _post_opening_balance(db: Any, user_id: UUID, account_id: UUID, provider: str, amount_minor: int, at) -> UUID:
+def _post_opening_balance(
+    db: Any,
+    user_id: UUID,
+    account_id: UUID,
+    label: str,
+    amount_minor: int,
+    at: datetime,
+    note: str = "Retroactively inferred from earliest reported SMS balance",
+) -> UUID:
     equity_id = chart.get_or_create_account(db, user_id, "Opening Balances", "equity")
     tx_id = db.execute(
         text(
             "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source)"
-            " VALUES (:u, :at, 'opening', :title, :note, 'sms')"
+            " VALUES (:u, :at, 'opening', :title, :note, 'system')"
             " RETURNING id"
         ),
         {
             "u": user_id,
             "at": at,
-            "title": f"{chart.provider_name(provider)} opening balance",
-            "note": "Retroactively inferred from earliest reported SMS balance",
+            "title": f"{label} opening balance",
+            "note": note,
         },
     ).scalar_one()
     db.execute(
@@ -77,6 +85,54 @@ def _post_opening_balance(db: Any, user_id: UUID, account_id: UUID, provider: st
         },
     )
     return tx_id
+
+
+def set_account_balance(
+    db: Any,
+    user_id: UUID,
+    account_id: UUID,
+    target_balance_minor: int,
+    *,
+    at: datetime | None = None,
+) -> UUID | None:
+    """Anchor an asset/liability account to `target_balance_minor` via a balanced opening entry."""
+    acct = db.execute(
+        text(
+            "SELECT id, name, kind, archived_at FROM ledger_accounts"
+            " WHERE id = :a AND user_id = :u"
+        ),
+        {"a": account_id, "u": user_id},
+    ).one_or_none()
+    if acct is None:
+        raise LookupError("Account not found.")
+    if acct.archived_at is not None:
+        raise ValueError("Cannot set balance on an archived account.")
+    if acct.kind not in ("asset", "liability"):
+        raise ValueError("Only asset and liability accounts can be reconciled.")
+
+    current_balance = int(
+        db.execute(
+            text(
+                "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+                " JOIN transactions t ON t.id = e.transaction_id"
+                " WHERE e.user_id = :u AND e.ledger_account_id = :a"
+            ),
+            {"u": user_id, "a": account_id},
+        ).scalar_one()
+    )
+    delta_needed = int(target_balance_minor) - current_balance
+    if delta_needed == 0:
+        return None
+    anchor_at = at or datetime.now(timezone.utc)
+    return _post_opening_balance(
+        db,
+        user_id,
+        account_id,
+        acct.name,
+        delta_needed,
+        anchor_at,
+        note="Anchored to user-specified current account balance",
+    )
 
 
 def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: bool = True) -> ReconciliationReport:
@@ -128,24 +184,11 @@ def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: 
         delta_needed = implied_before - prior_ledger_balance
         if delta_needed != 0:
             opening_at = first.received_at - timedelta(seconds=1)
-            opening_tx_id = _post_opening_balance(db, user_id, account_id, provider, delta_needed, opening_at)
+            opening_tx_id = _post_opening_balance(
+                db, user_id, account_id, chart.provider_name(provider), delta_needed, opening_at
+            )
             opening_balance_minor = delta_needed
 
-    # Evaluate running ledger balance up to each message's timestamp and compare against reported_minor.
-    mismatches: list[Mismatch] = []
-    seen_tx_ids: set[UUID] = set()
-    running_balance = int(
-        db.execute(
-            text(
-                "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
-                " JOIN transactions t ON t.id = e.transaction_id"
-                " WHERE e.user_id = :u AND e.ledger_account_id = :a"
-            ),
-            {"u": user_id, "a": account_id},
-        ).scalar_one()
-    )
-
-    # Recompute strictly in chronological order using non-opening transactions + opening balance.
     base_balance = int(
         db.execute(
             text(
@@ -172,13 +215,13 @@ def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: 
     tx_deltas = {r.tx_id: int(r.delta) for r in tx_rows}
     ordered_tx_ids = [r.tx_id for r in tx_rows]
 
-    # Map each transaction to the earliest message reporting balance_after_minor for it.
     msg_by_tx: dict[UUID, Any] = {}
     for r in rows:
         if r.transaction_id is not None and r.transaction_id not in msg_by_tx:
             msg_by_tx[r.transaction_id] = r
 
     checked = 0
+    mismatches: list[Mismatch] = []
     for tx_id in ordered_tx_ids:
         running_balance += tx_deltas.get(tx_id, 0)
         msg = msg_by_tx.get(tx_id)

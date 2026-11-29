@@ -40,4 +40,9 @@ class TransactionMetaIn(BaseModel):
 class AccountCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["asset", "liability", "expense", "income"]
-    subtype: Literal["cash", "mpesa", "bank", "mmf", "card", "loan"] | None = None
+    subtype: Literal["cash", "mpesa", "bank", "mmf", "savings", "card", "loan"] | None = None
+
+
+class AccountBalanceIn(BaseModel):
+    balance_minor: int
+    occurred_at: AwareDatetime | None = None

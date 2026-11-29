@@ -8,12 +8,13 @@ from app.api.deps import current_user, require_allowed_origin
 from app.core.db import get_db
 from app.core.errors import AppError, NotFound
 from app.schemas.ledger import (
+    AccountBalanceIn,
     AccountCreateIn,
     ManualTransactionIn,
     RecategoriseIn,
     TransactionMetaIn,
 )
-from app.services import ledger_writes
+from app.services import ledger_writes, reconcile
 from app.services.auth import AuthUser
 from app.services.ledger_writes import LedgerWriteError, NotFoundError
 
@@ -135,6 +136,33 @@ def create_account(
     )
     db.commit()
     return {"account": acct}
+
+
+@router.post("/accounts/{account_id}/balance", dependencies=[Depends(require_allowed_origin)])
+def anchor_account_balance(
+    account_id: UUID,
+    body: AccountBalanceIn,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        tx_id = reconcile.set_account_balance(
+            db,
+            user.id,
+            account_id,
+            body.balance_minor,
+            at=body.occurred_at,
+        )
+    except LookupError as exc:
+        raise NotFound(str(exc)) from exc
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+    db.commit()
+    return {
+        "account_id": str(account_id),
+        "balance_minor": body.balance_minor,
+        "opening_transaction_id": str(tx_id) if tx_id else None,
+    }
 
 
 @router.delete("/accounts/{account_id}", dependencies=[Depends(require_allowed_origin)])

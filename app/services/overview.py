@@ -11,15 +11,11 @@ from app.services.periods import Period, periods_for
 
 # Contract "type" values. Money market funds are savings products from the user's point of view.
 ACCOUNT_TYPES = {"mpesa": "mpesa", "bank": "bank", "cash": "cash", "savings": "savings", "mmf": "savings"}
+SAVINGS_SUBTYPES = {"mmf", "savings"}
 
 
 def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
-    """Income and expenses in a period, straight from the entries.
-
-    Only income and expense accounts count, so transfers between your own accounts and opening
-    balances can never be mistaken for earning or spending. Income is stored negative, hence
-    the sign flip. Fees sit on an expense account, so they are included in expenses.
-    """
+    """Income, expenses, and savings movement in a period."""
     rows = db.execute(
         text(
             "SELECT a.kind, sum(e.amount_minor) FROM entries e"
@@ -33,11 +29,39 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
     totals = {kind: int(total) for kind, total in rows}
     income = -totals.get("income", 0)
     expenses = totals.get("expense", 0)
-    return {"income_minor": income, "expenses_minor": expenses, "saved_minor": income - expenses}
+
+    # Saved tallies net movement on MMF/savings accounts (Ziidi, Etica, savings) and explicit savings txs.
+    mmf_net = db.execute(
+        text(
+            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+            " JOIN transactions t ON t.id = e.transaction_id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " WHERE e.user_id = :u AND a.kind = 'asset'"
+            "   AND lower(COALESCE(a.subtype, '')) IN ('mmf', 'savings')"
+            "   AND t.occurred_on BETWEEN :start AND :end"
+        ),
+        {"u": user_id, "start": period.start, "end": period.end},
+    ).scalar_one()
+
+    explicit_savings_net = db.execute(
+        text(
+            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+            " JOIN transactions t ON t.id = e.transaction_id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " WHERE e.user_id = :u AND t.kind = 'savings'"
+            "   AND a.kind = 'asset'"
+            "   AND lower(COALESCE(a.subtype, '')) NOT IN ('mmf', 'savings')"
+            "   AND t.occurred_on BETWEEN :start AND :end"
+        ),
+        {"u": user_id, "start": period.start, "end": period.end},
+    ).scalar_one()
+
+    saved = int(mmf_net or 0) + int(explicit_savings_net or 0)
+    return {"income_minor": income, "expenses_minor": expenses, "saved_minor": saved}
 
 
 def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
-    """Balances as of the end of `today` (Nairobi). Entries dated later are planned, not yet real."""
+    """Balances as of the end of `today` (Nairobi). Total balance reflects liquid cash, not MMFs."""
     rows = db.execute(
         text(
             "SELECT a.id, a.name, a.subtype, a.kind, a.archived_at IS NOT NULL AS archived,"
@@ -49,13 +73,22 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
         ),
         {"u": user_id, "today": today},
     ).all()
-    total = sum(int(r.balance) for r in rows)  # archived accounts still hold money
+
+    liquid_total = 0
+    for r in rows:
+        bal = int(r.balance)
+        sub = (r.subtype or "").lower()
+        if r.kind == "liability":
+            liquid_total -= abs(bal)
+        elif r.kind == "asset" and sub not in SAVINGS_SUBTYPES:
+            liquid_total += bal
+
     shown = sorted(
         (
             {
                 "id": str(r.id),
                 "name": r.name,
-                "type": "liability" if r.kind == "liability" else ACCOUNT_TYPES.get(r.subtype or "", "other"),
+                "type": "liability" if r.kind == "liability" else ACCOUNT_TYPES.get((r.subtype or "").lower(), "other"),
                 "balance_minor": int(r.balance),
             }
             for r in rows
@@ -63,7 +96,7 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
         ),
         key=lambda a: (-a["balance_minor"], a["name"]),
     )
-    return shown, total
+    return shown, liquid_total
 
 
 def build_overview(db: Any, user_id: UUID, month: str, today: date, recent: int = 5) -> dict:
