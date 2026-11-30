@@ -42,3 +42,4 @@ services:
 
 volumes:
   finance_pgdata:
+    name: synchela_pgdata
