@@ -1,4 +1,4 @@
-"""OAuth identities, optional password for OAuth users, App PIN lock fields, and plan tiers.
+"""OAuth identities, optional password for OAuth users, App PIN lock fields, plan tiers & trials.
 
 Revision ID: 0004
 Revises: 0003
@@ -16,6 +16,7 @@ UPGRADE = [
     "ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL",
     "ALTER TABLE users ADD COLUMN plan_tier text NOT NULL DEFAULT 'free' CHECK (plan_tier IN ('free', 'pro'))",
     "ALTER TABLE users ADD COLUMN plan_expires_at timestamptz",
+    "ALTER TABLE users ADD COLUMN trial_ends_at timestamptz",
     "ALTER TABLE users ADD COLUMN pin_hash text",
     "ALTER TABLE users ADD COLUMN pin_failed_attempts int NOT NULL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN pin_locked_until timestamptz",
@@ -75,6 +76,7 @@ DOWNGRADE = [
     "ALTER TABLE users DROP COLUMN pin_locked_until",
     "ALTER TABLE users DROP COLUMN pin_failed_attempts",
     "ALTER TABLE users DROP COLUMN pin_hash",
+    "ALTER TABLE users DROP COLUMN trial_ends_at",
     "ALTER TABLE users DROP COLUMN plan_expires_at",
     "ALTER TABLE users DROP COLUMN plan_tier",
     "UPDATE users SET password_hash = '' WHERE password_hash IS NULL",
