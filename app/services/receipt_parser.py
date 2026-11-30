@@ -108,13 +108,3 @@ def parse_receipt_payload(qr_text: str | None = None, raw_text: str | None = Non
         invoice_number=invoice_number,
         qr_url=qr_url,
     )
-
-from pydantic import BaseModel
-from app.services.receipt_parser import parse_receipt_payload
-
-
-class ReceiptParseIn(BaseModel):
-    qr_text: str | None = None
-    raw_text: str | None = None
-
-
