@@ -1,4 +1,4 @@
-"""Balance reconciliation: retroactive opening balances, target-balance anchoring, and mismatch checks."""
+"""Balance reconciliation: retroactive opening balances, SMS balance anchoring, and mismatch checks."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -59,7 +59,7 @@ def _post_opening_balance(
     tx_id = db.execute(
         text(
             "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source)"
-            " VALUES (:u, :at, 'opening', :title, :note, 'system')"
+            " VALUES (:u, :at, 'opening', :title, :note, 'manual')"
             " RETURNING id"
         ),
         {
@@ -94,6 +94,7 @@ def set_account_balance(
     target_balance_minor: int,
     *,
     at: datetime | None = None,
+    note: str = "Anchored to user-specified current account balance",
 ) -> UUID | None:
     """Anchor an asset/liability account to `target_balance_minor` via a balanced opening entry."""
     acct = db.execute(
@@ -131,8 +132,108 @@ def set_account_balance(
         acct.name,
         delta_needed,
         anchor_at,
-        note="Anchored to user-specified current account balance",
+        note=note,
     )
+
+
+def sync_provider_from_latest_message(db: Any, user_id: UUID, provider: str) -> UUID | None:
+    """Anchor `provider`'s ledger balance to the most recent parsed SMS that reported a balance,
+    preserving any subsequent ledger transactions recorded after that SMS."""
+    if provider not in chart.PROVIDER_ACCOUNTS:
+        return None
+
+    latest = db.execute(
+        text(
+            "SELECT m.id, m.transaction_id, m.received_at,"
+            "       COALESCE((m.parsed->>'occurred_at')::timestamptz, m.received_at) AS event_at,"
+            "       (m.parsed->>'balance_after_minor')::bigint AS reported_minor"
+            " FROM source_messages m"
+            " WHERE m.user_id = :u"
+            "   AND m.parse_status = 'parsed'"
+            "   AND m.parsed->>'provider' = :p"
+            "   AND m.parsed ? 'balance_after_minor'"
+            "   AND m.parsed->>'balance_after_minor' IS NOT NULL"
+            " ORDER BY COALESCE((m.parsed->>'occurred_at')::timestamptz, m.received_at) DESC,"
+            "          m.received_at DESC, m.created_at DESC"
+            " LIMIT 1"
+        ),
+        {"u": user_id, "p": provider},
+    ).one_or_none()
+    if latest is None or latest.reported_minor is None:
+        return None
+
+    account_id = chart.provider_account(db, user_id, provider)
+
+    # Sum of ledger entries up to and including the SMS's linked transaction (or timestamp).
+    if latest.transaction_id is not None:
+        tx_meta = db.execute(
+            text("SELECT occurred_at, created_at FROM transactions WHERE id = :t"),
+            {"t": latest.transaction_id},
+        ).one_or_none()
+    else:
+        tx_meta = None
+
+    if tx_meta is not None:
+        ledger_at_msg = int(
+            db.execute(
+                text(
+                    "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+                    " JOIN transactions t ON t.id = e.transaction_id"
+                    " WHERE e.user_id = :u AND e.ledger_account_id = :a"
+                    "   AND (t.occurred_at < :occ"
+                    "        OR (t.occurred_at = :occ AND t.created_at <= :cre))"
+                ),
+                {"u": user_id, "a": account_id, "occ": tx_meta.occurred_at, "cre": tx_meta.created_at},
+            ).scalar_one()
+        )
+        anchor_at = tx_meta.occurred_at - timedelta(microseconds=1)
+    else:
+        ledger_at_msg = int(
+            db.execute(
+                text(
+                    "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+                    " JOIN transactions t ON t.id = e.transaction_id"
+                    " WHERE e.user_id = :u AND e.ledger_account_id = :a"
+                    "   AND t.occurred_at <= :ev"
+                ),
+                {"u": user_id, "a": account_id, "ev": latest.event_at},
+            ).scalar_one()
+        )
+        anchor_at = latest.event_at - timedelta(microseconds=1)
+
+    delta_needed = int(latest.reported_minor) - ledger_at_msg
+    if delta_needed == 0:
+        return None
+
+    return _post_opening_balance(
+        db,
+        user_id,
+        account_id,
+        chart.provider_name(provider),
+        delta_needed,
+        anchor_at,
+        note="Anchored from reported SMS balance",
+    )
+
+
+def sync_all_from_latest_messages(db: Any, user_id: UUID) -> dict[str, UUID]:
+    """Sync every provider that has at least one parsed SMS reporting `balance_after_minor`."""
+    providers = db.execute(
+        text(
+            "SELECT DISTINCT parsed->>'provider' FROM source_messages"
+            " WHERE user_id = :u AND parse_status = 'parsed'"
+            "   AND parsed ? 'balance_after_minor'"
+            "   AND parsed->>'balance_after_minor' IS NOT NULL"
+        ),
+        {"u": user_id},
+    ).scalars().all()
+    anchored: dict[str, UUID] = {}
+    for p in providers:
+        if p:
+            tx_id = sync_provider_from_latest_message(db, user_id, p)
+            if tx_id is not None:
+                anchored[p] = tx_id
+    return anchored
 
 
 def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: bool = True) -> ReconciliationReport:

@@ -19,6 +19,7 @@ from sqlalchemy import text
 from app.parsers import Ignored, Parsed, Unrecognised, parse_message
 from app.parsers.common import normalise
 from app.services.posting import NeedsReview, Plan, build_plan
+from app.services.reconcile import sync_provider_from_latest_message
 
 PARSER_VERSION = "1"  # bump when parser behaviour changes, so old messages can be re-read
 
@@ -157,6 +158,8 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
     transaction_id, created = _post(db, user_id, parsed, plan)
     if created:
         _link(db, message_id, transaction_id)
+        if parsed.balance_after_minor is not None:
+            sync_provider_from_latest_message(db, user_id, parsed.provider)
         return Outcome("created", transaction_id, message_id)
 
     # Another message already described this event. If it means the same thing, this one is
@@ -164,6 +167,8 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
     # ledger is append-only, so we never silently rewrite what is already posted.
     if _existing_totals(db, transaction_id) == plan.totals():
         _link(db, message_id, transaction_id)
+        if parsed.balance_after_minor is not None:
+            sync_provider_from_latest_message(db, user_id, parsed.provider)
         return Outcome("merged", transaction_id, message_id)
 
     _flag_for_review(db, message_id, "conflicts_with_existing_transaction")

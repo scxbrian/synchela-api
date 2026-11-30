@@ -15,7 +15,7 @@ SAVINGS_SUBTYPES = {"mmf", "savings"}
 
 
 def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
-    """Income, expenses, and savings movement in a period."""
+    """Income, expenses, and net savings movement in a period (excluding opening balance anchors)."""
     rows = db.execute(
         text(
             "SELECT a.kind, sum(e.amount_minor) FROM entries e"
@@ -38,6 +38,7 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
             " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
             " WHERE e.user_id = :u AND a.kind = 'asset'"
             "   AND lower(COALESCE(a.subtype, '')) IN ('mmf', 'savings')"
+            "   AND t.kind <> 'opening'"
             "   AND t.occurred_on BETWEEN :start AND :end"
         ),
         {"u": user_id, "start": period.start, "end": period.end},
@@ -60,8 +61,10 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
     return {"income_minor": income, "expenses_minor": expenses, "saved_minor": saved}
 
 
-def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
-    """Balances as of the end of `today` (Nairobi). Total balance reflects liquid cash, not MMFs."""
+def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int]:
+    """Balances as of the end of `today` (Nairobi).
+    Returns (shown_accounts, liquid_total_minor, saved_total_minor).
+    """
     rows = db.execute(
         text(
             "SELECT a.id, a.name, a.subtype, a.kind, a.archived_at IS NOT NULL AS archived,"
@@ -75,13 +78,17 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
     ).all()
 
     liquid_total = 0
+    saved_total = 0
     for r in rows:
         bal = int(r.balance)
         sub = (r.subtype or "").lower()
         if r.kind == "liability":
             liquid_total -= abs(bal)
-        elif r.kind == "asset" and sub not in SAVINGS_SUBTYPES:
-            liquid_total += bal
+        elif r.kind == "asset":
+            if sub in SAVINGS_SUBTYPES:
+                saved_total += bal
+            else:
+                liquid_total += bal
 
     shown = sorted(
         (
@@ -96,12 +103,12 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int]:
         ),
         key=lambda a: (-a["balance_minor"], a["name"]),
     )
-    return shown, liquid_total
+    return shown, liquid_total, saved_total
 
 
 def build_overview(db: Any, user_id: UUID, month: str, today: date, recent: int = 5) -> dict:
     current, previous = periods_for(month, today)
-    accounts, total_balance = _accounts(db, user_id, today)
+    accounts, total_balance, total_saved = _accounts(db, user_id, today)
 
     # "No earlier data" is different from "earlier data that happens to be zero".
     has_history = db.execute(
@@ -115,6 +122,7 @@ def build_overview(db: Any, user_id: UUID, month: str, today: date, recent: int 
         "period": current.as_json(),
         "previous_period": previous.as_json(),
         "total_balance_minor": total_balance,
+        "total_saved_minor": total_saved,
         "accounts": accounts,
         "summary": {**_flows(db, user_id, current), "previous": _flows(db, user_id, previous) if has_history else None},
         "recent_transactions": recent_rows,
