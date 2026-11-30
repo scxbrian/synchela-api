@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_user, ingest_user, require_allowed_origin
 from app.core.db import get_db
 from app.core.errors import AppError
+from app.core.ratelimit import rate_limit
 from app.schemas.ingest import SmsIn
 from app.services.auth import AuthUser
 from app.services.intake import ingest_sms
@@ -21,7 +22,7 @@ class ReceiptParseIn(BaseModel):
     raw_text: str | None = None
 
 
-@router.post("/ingest/sms")
+@router.post("/ingest/sms", dependencies=[Depends(rate_limit("ingest_sms", 60, 60))])
 def ingest(body: SmsIn, user: AuthUser = Depends(ingest_user), db: Session = Depends(get_db)) -> dict:
     """Called by the phone's SMS forwarder. Every handled message answers 200, even duplicates
     and ones ignored on purpose, so the forwarder never retries something we already dealt with."""
@@ -34,7 +35,11 @@ def ingest(body: SmsIn, user: AuthUser = Depends(ingest_user), db: Session = Dep
     }
 
 
-@router.post("/import/statement", status_code=201, dependencies=[Depends(require_allowed_origin)])
+@router.post(
+    "/import/statement",
+    status_code=201,
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_statement", 6, 60))],
+)
 async def import_statement(
     file: UploadFile = File(...),
     password: str | None = Form(default=None),
@@ -68,7 +73,10 @@ async def import_statement(
     }
 
 
-@router.post("/import/receipt", dependencies=[Depends(require_allowed_origin)])
+@router.post(
+    "/import/receipt",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_receipt", 20, 60))],
+)
 def parse_receipt(
     body: ReceiptParseIn,
     user: AuthUser = Depends(current_user),

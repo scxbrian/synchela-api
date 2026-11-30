@@ -17,9 +17,10 @@ from app.core.errors import TooManyRequests, Unauthorized
 from app.services import chart
 
 
-SESSION_IDLE = timedelta(days=14)  # signed out after this long without use
-SESSION_MAX = timedelta(days=90)  # and never stays signed in longer than this
-TOUCH_EVERY = timedelta(hours=1)  # how often "last seen" is written, to keep writes rare
+
+SESSION_IDLE = timedelta(minutes=15)  # signed out after this long without use
+SESSION_MAX = timedelta(hours=24)  # and never stays signed in longer than this
+TOUCH_EVERY = timedelta(minutes=2)  # how often "last seen" is written, to keep writes rare
 MAX_FAILURES = 5
 FAILURE_WINDOW = timedelta(minutes=15)
 

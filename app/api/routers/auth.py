@@ -6,6 +6,7 @@ from app.api.deps import clear_session_cookie, current_user, require_allowed_ori
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import AppError, Conflict, NotFound
+from app.core.ratelimit import rate_limit
 from app.schemas.auth import LoginIn, RegisterIn, TokenCreateIn
 from app.services import auth, ledger_writes
 from app.services.auth import AuthUser
@@ -20,7 +21,11 @@ def _user_body(user: AuthUser, token: str | None = None) -> dict:
     return body
 
 
-@router.post("/register", status_code=201, dependencies=[Depends(require_allowed_origin)])
+@router.post(
+    "/register",
+    status_code=201,
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("auth_register", 5, 300))],
+)
 def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     try:
         user_id = auth.create_user(db, body.email, body.display_name, body.password)
@@ -40,7 +45,10 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
     return _user_body(user, mobile_token)
 
 
-@router.post("/login", dependencies=[Depends(require_allowed_origin)])
+@router.post(
+    "/login",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("auth_login", 10, 60))],
+)
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     user, session_token = auth.login(db, body.email, body.password, request.headers.get("user-agent", ""))
     mobile_token = None
@@ -49,7 +57,6 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         db.commit()
     set_session_cookie(response, session_token)
     return _user_body(user, mobile_token)
-
 
 @router.post("/logout", dependencies=[Depends(require_allowed_origin)])
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
