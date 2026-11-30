@@ -1,6 +1,8 @@
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -14,7 +16,7 @@ from app.schemas.ledger import (
     RecategoriseIn,
     TransactionMetaIn,
 )
-from app.services import ledger_writes, reconcile
+from app.services import categorizer, chart, ledger_writes, reconcile
 from app.services.auth import AuthUser
 from app.services.ledger_writes import LedgerWriteError, NotFoundError
 
@@ -174,3 +176,124 @@ def archive_account(
     acct = _run_write(ledger_writes.archive_account, db, user.id, account_id)
     db.commit()
     return {"account": acct}
+
+class RuleCreateIn(BaseModel):
+    match_type: Literal["counterparty_ref", "merchant_key"]
+    match_value: str = Field(min_length=2, max_length=120)
+    category_account_id: UUID
+    apply_to_existing: bool = True
+
+
+@router.post("/rules", status_code=201, dependencies=[Depends(require_allowed_origin)])
+def create_or_update_rule(
+    body: RuleCreateIn,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    cat = db.execute(
+        text(
+            "SELECT id, name, kind, archived_at FROM ledger_accounts"
+            " WHERE id = :cid AND user_id = :u"
+        ),
+        {"cid": body.category_account_id, "u": user.id},
+    ).one_or_none()
+    if cat is None or cat.archived_at is not None:
+        raise NotFound("Category account not found.")
+    if cat.kind != "expense":
+        raise AppError("Rules currently support expense categories.")
+
+    try:
+        categorizer.save_rule(
+            db,
+            user.id,
+            match_type=body.match_type,
+            match_value=body.match_value,
+            category_account_id=body.category_account_id,
+        )
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+
+    updated_entries = 0
+    if body.apply_to_existing:
+        uncat_id = db.execute(
+            text(
+                "SELECT id FROM ledger_accounts"
+                " WHERE user_id = :u AND kind = 'expense' AND name = :n"
+            ),
+            {"u": user.id, "n": chart.UNCATEGORISED},
+        ).scalar_one_or_none()
+
+        if uncat_id is not None and uncat_id != body.category_account_id:
+            clean_val = (
+                categorizer.normalize_phone(body.match_value)
+                if body.match_type == "counterparty_ref" and categorizer.is_phone_number(body.match_value)
+                else (
+                    categorizer.normalize_merchant_key(body.match_value)
+                    if body.match_type == "merchant_key"
+                    else body.match_value.strip().lower()
+                )
+            )
+            if clean_val:
+                if body.match_type == "counterparty_ref":
+                    matching_txs = db.execute(
+                        text(
+                            "SELECT id FROM transactions"
+                            " WHERE user_id = :u AND counterparty_ref IS NOT NULL"
+                            "   AND lower(regexp_replace(counterparty_ref, '[^0-9+]', '', 'g')) IN (:raw, :norm)"
+                        ),
+                        {
+                            "u": user.id,
+                            "raw": body.match_value.strip().lower(),
+                            "norm": clean_val,
+                        },
+                    ).scalars().all()
+                else:
+                    matching_txs = db.execute(
+                        text(
+                            "SELECT id FROM transactions"
+                            " WHERE user_id = :u AND counterparty_name IS NOT NULL"
+                            "   AND lower(counterparty_name) LIKE :pat"
+                        ),
+                        {"u": user.id, "pat": f"%{clean_val}%"},
+                    ).scalars().all()
+
+                if matching_txs:
+                    entries_to_move = db.execute(
+                        text(
+                            "SELECT id FROM entries"
+                            " WHERE user_id = :u AND transaction_id = ANY(:txs)"
+                            "   AND ledger_account_id = :uncat"
+                        ),
+                        {"u": user.id, "txs": matching_txs, "uncat": uncat_id},
+                    ).scalars().all()
+
+                    for eid in entries_to_move:
+                        db.execute(
+                            text(
+                                "UPDATE entries SET ledger_account_id = :new_cat"
+                                " WHERE id = :eid AND user_id = :u"
+                            ),
+                            {"new_cat": body.category_account_id, "eid": eid, "u": user.id},
+                        )
+                        db.execute(
+                            text(
+                                "INSERT INTO category_audit_log"
+                                " (user_id, entry_id, old_account_id, new_account_id, changed_by)"
+                                " VALUES (:u, :eid, :old_c, :new_c, 'rule')"
+                            ),
+                            {
+                                "u": user.id,
+                                "eid": eid,
+                                "old_c": uncat_id,
+                                "new_c": body.category_account_id,
+                            },
+                        )
+                        updated_entries += 1
+
+    db.commit()
+    return {
+        "ok": True,
+        "match_type": body.match_type,
+        "category_id": str(body.category_account_id),
+        "updated_existing_entries": updated_entries,
+    }

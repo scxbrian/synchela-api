@@ -11,6 +11,7 @@ from uuid import UUID
 
 from app.parsers import Parsed
 from app.services import chart
+from app.services import categorizer
 
 
 class NeedsReview(Exception):
@@ -58,12 +59,21 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
     amount = p.amount_minor
 
     if p.kind in _SPENDING:
-        # The fee is part of the same transaction on its own line, so "what did M-Pesa
-        # fees cost me this month" is a plain sum over the Fees account.
         is_airtime = p.kind == "mpesa.airtime"
+        expense_acct = (
+            category("expense", chart.AIRTIME)
+            if is_airtime
+            else categorizer.resolve_expense_category(
+                db,
+                user_id,
+                tx_kind=p.kind,
+                counterparty=p.counterparty,
+                counterparty_ref=p.counterparty_ref,
+            )
+        )
         entries = [
             (asset("mpesa"), -(amount + p.fee_minor)),
-            (category("expense", chart.AIRTIME if is_airtime else chart.UNCATEGORISED), amount),
+            (expense_acct, amount),
         ]
         if p.fee_minor:
             entries.append((category("expense", chart.FEES), p.fee_minor))
@@ -97,19 +107,19 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
 
     if p.kind == "coop.card_purchase":
         if p.currency != "KES":
-            # Co-op reports only the foreign amount; the KES figure is unknown until the statement.
             raise NeedsReview("foreign_currency")
-        return Plan(
-            "expense", p.counterparty or "Card payment",
-            ((asset("coop"), -amount), (category("expense", chart.UNCATEGORISED), amount)),
+        exp_acct = categorizer.resolve_expense_category(
+            db, user_id, tx_kind=p.kind, counterparty=p.counterparty, counterparty_ref=p.counterparty_ref
         )
+        return Plan("expense", p.counterparty or "Card payment", ((asset("coop"), -amount), (exp_acct, amount)))
     if p.kind == "coop.till_payment":
+        exp_acct = categorizer.resolve_expense_category(
+            db, user_id, tx_kind=p.kind, counterparty=p.counterparty, counterparty_ref=p.counterparty_ref
+        )
         return Plan(
             "expense", p.counterparty or "Till payment",
-            ((asset("coop"), -amount), (category("expense", chart.UNCATEGORISED), amount)),
+            ((asset("coop"), -amount), (exp_acct, amount)),
             f"Till {p.counterparty_ref}" if p.counterparty_ref else None,
         )
-    if p.kind == "coop.deposit_from_mpesa":
-        return Plan("transfer", "M-Pesa to Co-op Bank", ((asset("mpesa"), -amount), (asset("coop"), amount)))
 
     raise NeedsReview("no_posting_rule")

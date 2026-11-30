@@ -6,7 +6,7 @@ the caller.
 """
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -158,7 +158,113 @@ def revoke_session(db: Any, token: str) -> None:
         {"h": security.hash_token(token)},
     )
 
+PIN_MAX_FAILURES = 5
+PIN_LOCK_DURATION = timedelta(minutes=15)
 
+
+def set_user_pin(db: Any, user_id: UUID, pin: str) -> None:
+    clean = pin.strip()
+    if not clean.isdigit() or not (4 <= len(clean) <= 6):
+        raise ValueError("PIN must be 4 to 6 digits.")
+    db.execute(
+        text(
+            "UPDATE users SET pin_hash = :h, pin_failed_attempts = 0, pin_locked_until = NULL"
+            " WHERE id = :u"
+        ),
+        {"h": security.hash_password(clean), "u": user_id},
+    )
+
+
+def verify_user_pin(db: Any, user_id: UUID, pin: str) -> bool:
+    row = db.execute(
+        text("SELECT pin_hash, pin_failed_attempts, pin_locked_until FROM users WHERE id = :u"),
+        {"u": user_id},
+    ).one_or_none()
+    if row is None or not row.pin_hash:
+        raise Unauthorized("No App PIN is set on this account.")
+
+    now = datetime.now(timezone.utc)
+    if row.pin_locked_until is not None and row.pin_locked_until > now:
+        raise TooManyRequests("Too many PIN attempts. Try again in 15 minutes.")
+
+    clean = pin.strip()
+    if security.verify_password(row.pin_hash, clean):
+        db.execute(
+            text("UPDATE users SET pin_failed_attempts = 0, pin_locked_until = NULL WHERE id = :u"),
+            {"u": user_id},
+        )
+        return True
+
+    attempts = int(row.pin_failed_attempts or 0) + 1
+    locked_until = now + PIN_LOCK_DURATION if attempts >= PIN_MAX_FAILURES else None
+    db.execute(
+        text(
+            "UPDATE users SET pin_failed_attempts = :a, pin_locked_until = :l WHERE id = :u"
+        ),
+        {"a": attempts, "l": locked_until, "u": user_id},
+    )
+    return False
+
+
+def get_or_create_oauth_user(
+    db: Any,
+    provider: str,
+    provider_sub: str,
+    email: str | None,
+    display_name: str | None,
+) -> AuthUser:
+    clean_sub = provider_sub.strip()
+    if not clean_sub:
+        raise ValueError("Missing OAuth subject identifier.")
+
+    linked = db.execute(
+        text(
+            "SELECT u.id, u.email, u.display_name, u.is_active"
+            " FROM oauth_identities oi JOIN users u ON u.id = oi.user_id"
+            " WHERE oi.provider = :p AND oi.provider_sub = :s"
+        ),
+        {"p": provider, "s": clean_sub},
+    ).one_or_none()
+    if linked is not None:
+        if not linked.is_active:
+            raise Unauthorized("Account is inactive.")
+        return AuthUser(linked.id, linked.email, linked.display_name)
+
+    norm_email = normalise_email(email) if email else None
+    user_row = None
+    if norm_email:
+        user_row = db.execute(
+            text("SELECT id, email, display_name, is_active FROM users WHERE lower(email) = :e"),
+            {"e": norm_email},
+        ).one_or_none()
+
+    if user_row is not None:
+        if not user_row.is_active:
+            raise Unauthorized("Account is inactive.")
+        user_id = user_row.id
+        resolved_email = user_row.email
+        resolved_name = user_row.display_name
+    else:
+        resolved_email = norm_email or f"{provider}_{clean_sub}@oauth.synchela.local"
+        resolved_name = (display_name or "").strip() or (resolved_email.split("@")[0].replace(".", " ").title())
+        user_id = db.execute(
+            text(
+                "INSERT INTO users (email, display_name, password_hash)"
+                " VALUES (:e, :n, NULL) RETURNING id"
+            ),
+            {"e": resolved_email, "n": resolved_name},
+        ).scalar_one()
+        chart.seed_default_categories(db, user_id)
+
+    db.execute(
+        text(
+            "INSERT INTO oauth_identities (user_id, provider, provider_sub, email)"
+            " VALUES (:u, :p, :s, :e)"
+            " ON CONFLICT (provider, provider_sub) DO NOTHING"
+        ),
+        {"u": user_id, "p": provider, "s": clean_sub, "e": norm_email},
+    )
+    return AuthUser(user_id, resolved_email, resolved_name)
 # ---- API tokens (for the phone's SMS forwarder) -------------------------------------------
 def create_api_token(db: Any, user_id: UUID, name: str, scope: str = "ingest") -> str:
     """Returns the token. This is the only time it exists in readable form."""
