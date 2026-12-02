@@ -46,18 +46,30 @@ _TITLE_RULES = (
 )
 
 _MONTHS = {
-    "jan": 1, "january": 1,
-    "feb": 2, "february": 2,
-    "mar": 3, "march": 3,
-    "apr": 4, "april": 4,
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
     "may": 5,
-    "jun": 6, "june": 6,
-    "jul": 7, "july": 7,
-    "aug": 8, "august": 8,
-    "sep": 9, "sept": 9, "september": 9,
-    "oct": 10, "october": 10,
-    "nov": 11, "november": 11,
-    "dec": 12, "december": 12,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
 }
 
 SUPPORTED_PROVIDERS: tuple[dict[str, str], ...] = (
@@ -574,13 +586,37 @@ def import_pdf_statement(
         acct_id = chart.provider_account(db, user_id, provider_key)
         acct_name = chart.provider_name(provider_key)
 
-    has_existing_history = bool(
-        db.execute(
-            text("SELECT 1 FROM entries WHERE user_id = :u AND ledger_account_id = :a LIMIT 1"),
-            {"u": user_id, "a": acct_id},
-        ).scalar_one_or_none()
-    )
-    live_before = _live_balance_minor(db, user_id, acct_id, today)
+    # Snapshot live balances for the primary account AND every peer account before any writes
+    touched_accts: set[UUID] = {acct_id}
+    peer_cache: dict[str, UUID] = {}
+    for r in parsed_rows:
+        if r.kind == "transfer" and r.target_provider:
+            if r.target_provider not in peer_cache:
+                peer_cache[r.target_provider] = chart.provider_account(db, user_id, r.target_provider)
+            touched_accts.add(peer_cache[r.target_provider])
+
+    has_history_before: dict[UUID, bool] = {}
+    live_before_map: dict[UUID, int] = {}
+    for aid in touched_accts:
+        has_history_before[aid] = bool(
+            db.execute(
+                text("SELECT 1 FROM entries WHERE user_id = :u AND ledger_account_id = :a LIMIT 1"),
+                {"u": user_id, "a": aid},
+            ).scalar_one_or_none()
+        )
+        live_before_map[aid] = _live_balance_minor(db, user_id, aid, today)
+
+    # Preload existing external_refs in one query so multi-year M-Pesa PDFs don't N+1
+    existing_by_ref: dict[str, Any] = {
+        row.external_ref: row
+        for row in db.execute(
+            text(
+                "SELECT id, kind, source_provider, title, external_ref FROM transactions"
+                " WHERE user_id = :u AND external_ref IS NOT NULL"
+            ),
+            {"u": user_id},
+        )
+    }
 
     exp_uncat = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED, "expense")
     inc_uncat = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED_INCOME, "income")
@@ -588,6 +624,8 @@ def import_pdf_statement(
     fees_acct = chart.get_or_create_account(db, user_id, chart.FEES, "expense")
     air_acct = chart.get_or_create_account(db, user_id, chart.AIRTIME, "expense")
 
+    cat_cache: dict[str, UUID | None] = {}
+    pending_entries: list[dict[str, Any]] = []
     imported = overwritten = dupes = failed = 0
 
     for r in parsed_rows:
@@ -598,7 +636,7 @@ def import_pdf_statement(
         safe_title = (r.title or r.note or f"{acct_name} Transaction").strip()[:180]
 
         if r.kind == "transfer" and r.target_provider:
-            peer_id = chart.provider_account(db, user_id, r.target_provider)
+            peer_id = peer_cache[r.target_provider]
             entries = (
                 [(peer_id, -r.amount_minor), (acct_id, r.amount_minor)]
                 if r.inflow
@@ -612,26 +650,22 @@ def import_pdf_statement(
         elif r.kind == "income":
             entries, tx_kind = [(acct_id, r.amount_minor), (inc_uncat, -r.amount_minor)], "income"
         else:
-            exp_target = (
-                air_acct
-                if safe_title == "Airtime"
-                else categorizer.resolve_expense_category(
-                    db,
-                    user_id,
-                    tx_kind="statement.expense",
-                    counterparty=r.counterparty or safe_title,
-                    counterparty_ref=None,
-                )
-            )
+            if safe_title == "Airtime":
+                exp_target = air_acct
+            else:
+                cp_key = r.counterparty or safe_title
+                if cp_key not in cat_cache:
+                    cat_cache[cp_key] = categorizer.resolve_expense_category(
+                        db,
+                        user_id,
+                        tx_kind="statement.expense",
+                        counterparty=cp_key,
+                        counterparty_ref=None,
+                    )
+                exp_target = cat_cache[cp_key]
             entries, tx_kind = [(acct_id, -r.amount_minor), (exp_target or exp_uncat, r.amount_minor)], "expense"
 
-        existing = db.execute(
-            text(
-                "SELECT id, kind, source_provider, title FROM transactions"
-                " WHERE user_id = :u AND external_ref = :ref"
-            ),
-            {"u": user_id, "ref": r.reference},
-        ).one_or_none()
+        existing = existing_by_ref.get(r.reference)
 
         if existing is not None:
             if existing.source_provider not in (None, provider_key):
@@ -648,7 +682,6 @@ def import_pdf_statement(
             want_entries = sorted(entries)
 
             if cur_entries == want_entries:
-                # Entries already match — update only mutable metadata allowed by transactions_guard_update()
                 db.execute(
                     text(
                         "UPDATE transactions"
@@ -667,13 +700,8 @@ def import_pdf_statement(
                 overwritten += 1
                 continue
 
-            # Amounts or accounts differ — post an append-only reversal and insert the authoritative row
             replacement_ref = f"{r.reference}#stmt"
-            already_replaced = db.execute(
-                text("SELECT 1 FROM transactions WHERE user_id = :u AND external_ref = :ref"),
-                {"u": user_id, "ref": replacement_ref},
-            ).scalar_one_or_none()
-            if already_replaced:
+            if replacement_ref in existing_by_ref:
                 dupes += 1
                 continue
 
@@ -693,13 +721,8 @@ def import_pdf_statement(
                     "rev_of": existing.id,
                 },
             ).scalar_one()
-            db.execute(
-                text(
-                    "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
-                    " VALUES (:u, :t, :a, :m)"
-                ),
-                [{"u": user_id, "t": rev_id, "a": a, "m": -amt} for a, amt in cur_entries],
-            )
+            for a, amt in cur_entries:
+                pending_entries.append({"u": user_id, "t": rev_id, "a": a, "m": -amt})
             r_ref = replacement_ref
         else:
             r_ref = r.reference
@@ -721,25 +744,39 @@ def import_pdf_statement(
                 "cn": r.counterparty,
             },
         ).scalar_one()
-        db.execute(
-            text(
-                "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
-                " VALUES (:u, :t, :a, :m)"
-            ),
-            [{"u": user_id, "t": tx_id, "a": a, "m": amt} for a, amt in entries],
-        )
+        existing_by_ref[r_ref] = True
+        for a, amt in entries:
+            pending_entries.append({"u": user_id, "t": tx_id, "a": a, "m": amt})
+
         if existing is not None:
             overwritten += 1
         else:
             imported += 1
 
+    if pending_entries:
+        for i in range(0, len(pending_entries), BATCH_SIZE):
+            db.execute(
+                text(
+                    "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+                    " VALUES (:u, :t, :a, :m)"
+                ),
+                pending_entries[i : i + BATCH_SIZE],
+            )
+
     latest_bal = next((r.balance_minor for r in reversed(parsed_rows) if r.balance_minor is not None), None)
     earliest_at = parsed_rows[0].occurred_at
 
-    # Preserve today's live balance if the user already has live SMS/manual balance history;
-    # otherwise anchor to the statement's closing balance so the new account reflects reality.
-    target_balance = live_before if has_existing_history else (latest_bal if latest_bal is not None else live_before)
-    _reanchor_opening_balance(db, user_id, acct_id, target_balance, earliest_at, today)
+    # Re-anchor EVERY touched account (primary + any transfer peer accounts like M-Pesa)
+    for aid in touched_accts:
+        if aid == acct_id:
+            target_balance = (
+                live_before_map[aid]
+                if has_history_before[aid]
+                else (latest_bal if latest_bal is not None else live_before_map[aid])
+            )
+        else:
+            target_balance = live_before_map[aid]
+        _reanchor_opening_balance(db, user_id, aid, target_balance, earliest_at, today)
 
     return ImportSummary(
         provider=provider_key,
