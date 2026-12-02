@@ -627,7 +627,7 @@ def import_pdf_statement(
 
         existing = db.execute(
             text(
-                "SELECT id, source_provider, title FROM transactions"
+                "SELECT id, kind, source_provider, title FROM transactions"
                 " WHERE user_id = :u AND external_ref = :ref"
             ),
             {"u": user_id, "ref": r.reference},
@@ -681,11 +681,12 @@ def import_pdf_statement(
                 text(
                     "INSERT INTO transactions"
                     " (user_id, occurred_at, kind, title, note, source, source_provider, reversal_of)"
-                    " VALUES (:u, :at, 'reversal', :t, :n, 'import', :sp, :rev_of) RETURNING id"
+                    " VALUES (:u, :at, :rev_kind, :t, :n, 'import', :sp, :rev_of) RETURNING id"
                 ),
                 {
                     "u": user_id,
                     "at": r.occurred_at,
+                    "rev_kind": existing.kind,
                     "t": f"Reversal: {existing.title}"[:180],
                     "n": f"Superseded by {provider_key} statement ({r.reference})",
                     "sp": provider_key,
