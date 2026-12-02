@@ -98,23 +98,23 @@ def _split_trailing_money(tokens: list[str]) -> tuple[list[str], list[tuple[str,
     return tokens[: i + 1], nums
 
 
-def _mpesa_meta(details: str) -> tuple[str, str | None, bool]:
+def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
     clean = re.sub(r"\s+", " ", details).strip()
     if not clean:
-        return "M-Pesa Transaction", None, False
-    if "ziidi" in clean.lower():
-        return "Ziidi MMF Transfer", "Ziidi", True
+        return "M-Pesa Transaction", None, None
+    mmf_key = chart.match_mmf_provider(clean)
+    if mmf_key:
+        mmf_name = chart.provider_name(mmf_key)
+        return f"{mmf_name} Transfer", mmf_name, mmf_key
     if clean.lower().startswith("airtime purchase"):
-        return "Airtime", None, False
+        return "Airtime", None, None
     for pat, prefix in _TITLE_RULES:
         m = re.match(pat, clean, re.I)
         if m:
             target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", m.group(1), flags=re.I).strip()
             title = f"{prefix}{target}".strip() if target else clean
-            return (title or clean)[:180], (target[:120] or None), False
-    return clean[:180], None, False
-
-
+            return (title or clean)[:180], (target[:120] or None), None
+    return clean[:180], None, None
 def parse_statement_rows(raw_text: str) -> tuple[str, list[StatementRow]]:
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     records, cur = [], []

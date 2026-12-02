@@ -15,7 +15,35 @@ PROVIDER_ACCOUNTS: dict[str, tuple[str, str]] = {
     "coop": ("Co-op Bank", "bank"),
     "ziidi": ("Ziidi", "mmf"),
     "etica": ("Etica", "mmf"),
+    "cic": ("CIC MMF", "mmf"),
+    "sanlam": ("Sanlam MMF", "mmf"),
+    "britam": ("Britam MMF", "mmf"),
+    "old_mutual": ("Old Mutual MMF", "mmf"),
+    "ncba": ("NCBA MMF", "mmf"),
+    "icea": ("ICEA Lion MMF", "mmf"),
+    "madison": ("Madison MMF", "mmf"),
+    "jubilee": ("Jubilee MMF", "mmf"),
+    "mali": ("Mali", "mmf"),
 }
+
+# Substring keywords (lowercase) -> provider key in PROVIDER_ACCOUNTS
+MMF_ALIASES: tuple[tuple[str, str], ...] = (
+    ("ziidi", "ziidi"),
+    ("etica", "etica"),
+    ("cic unit", "cic"),
+    ("cic money", "cic"),
+    ("cic mmf", "cic"),
+    ("sanlam", "sanlam"),
+    ("britam", "britam"),
+    ("old mutual", "old_mutual"),
+    ("ncba unit", "ncba"),
+    ("ncba money", "ncba"),
+    ("ncba mmf", "ncba"),
+    ("icea", "icea"),
+    ("madison", "madison"),
+    ("jubilee", "jubilee"),
+    ("mali", "mali"),
+)
 
 UNCATEGORISED = "Uncategorised"
 UNCATEGORISED_INCOME = "Uncategorised Income"
@@ -64,3 +92,46 @@ def provider_name(provider: str) -> str:
 def provider_account(db: Any, user_id: UUID, provider: str) -> UUID:
     name, subtype = PROVIDER_ACCOUNTS[provider]
     return get_or_create_account(db, user_id, name, "asset", subtype)
+
+def match_mmf_provider(counterparty: str | None) -> str | None:
+    """Return a canonical MMF provider key if the counterparty name matches a known Kenyan MMF."""
+    if not counterparty:
+        return None
+    norm = " ".join(counterparty.lower().split())
+    if norm == "cic":
+        return "cic"
+    if norm == "ncba":
+        return "ncba"
+    for keyword, provider_key in MMF_ALIASES:
+        if keyword in norm:
+            return provider_key
+    return None
+
+
+def resolve_own_account(db: Any, user_id: UUID, counterparty: str | None, *, exclude_provider: str = "mpesa") -> tuple[UUID, str] | None:
+    """Resolve a counterparty name to one of the user's own asset/liability accounts or a known MMF."""
+    if not counterparty:
+        return None
+
+    mmf_key = match_mmf_provider(counterparty)
+    if mmf_key and mmf_key != exclude_provider:
+        return provider_account(db, user_id, mmf_key), provider_name(mmf_key)
+
+    norm = " ".join(counterparty.lower().split())
+    excluded_name = PROVIDER_ACCOUNTS.get(exclude_provider, ("", ""))[0].lower()
+    rows = db.execute(
+        text(
+            "SELECT id, name FROM ledger_accounts"
+            " WHERE user_id = :u AND kind IN ('asset', 'liability') AND archived_at IS NULL"
+        ),
+        {"u": user_id},
+    ).all()
+
+    for r in rows:
+        acct_norm = " ".join((r.name or "").lower().split())
+        if not acct_norm or acct_norm == excluded_name:
+            continue
+        if norm == acct_norm or norm.startswith(f"{acct_norm} ") or acct_norm.startswith(f"{norm} "):
+            return r.id, r.name
+
+    return None

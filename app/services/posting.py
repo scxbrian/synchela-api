@@ -49,6 +49,10 @@ _SPENDING = {"mpesa.sent", "mpesa.paybill", "mpesa.till", "mpesa.airtime"}
 _RECEIVING_IN_MPESA = {"mpesa.received", "coop.mpesa_received_notice"}
 
 
+_SPENDING = {"mpesa.sent", "mpesa.paybill", "mpesa.till", "mpesa.airtime"}
+_RECEIVING_IN_MPESA = {"mpesa.received", "coop.mpesa_received_notice"}
+
+
 def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
     def asset(provider: str) -> UUID:
         return chart.provider_account(db, user_id, provider)
@@ -59,6 +63,19 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
     amount = p.amount_minor
 
     if p.kind in _SPENDING:
+        if p.kind != "mpesa.airtime":
+            own = chart.resolve_own_account(db, user_id, p.counterparty, exclude_provider="mpesa")
+            if own:
+                target_id, target_name = own
+                entries: list[tuple[UUID, int]] = [
+                    (asset("mpesa"), -(amount + p.fee_minor)),
+                    (target_id, amount),
+                ]
+                if p.fee_minor:
+                    entries.append((category("expense", chart.FEES), p.fee_minor))
+                note = f"Account: {p.counterparty_ref}" if p.kind == "mpesa.paybill" and p.counterparty_ref else None
+                return Plan("transfer", f"To {target_name}", tuple(entries), note)
+
         is_airtime = p.kind == "mpesa.airtime"
         expense_acct = (
             category("expense", chart.AIRTIME)
@@ -87,17 +104,18 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
         return Plan("expense", title or "M-Pesa payment", tuple(entries), note)
 
     if p.kind in _RECEIVING_IN_MPESA:
-        fund = OWN_FUNDS.get((p.counterparty or "").strip().lower())
-        if fund:
+        own = chart.resolve_own_account(db, user_id, p.counterparty, exclude_provider="mpesa")
+        if own:
+            source_id, source_name = own
             return Plan(
-                "transfer", f"From {chart.provider_name(fund)}",
-                ((asset(fund), -amount), (asset("mpesa"), amount)),
+                "transfer", f"From {source_name}",
+                ((source_id, -amount), (asset("mpesa"), amount)),
             )
         return Plan(
             "income", f"Received from {p.counterparty}",
             ((asset("mpesa"), amount), (category("income", chart.UNCATEGORISED_INCOME), -amount)),
         )
-
+    
     if p.kind == "ziidi.invested":
         return Plan("transfer", "Invested in Ziidi", ((asset("mpesa"), -amount), (asset("ziidi"), amount)))
     if p.kind == "ziidi.withdrawn":
