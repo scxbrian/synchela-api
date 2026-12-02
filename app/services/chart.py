@@ -24,6 +24,9 @@ PROVIDER_ACCOUNTS: dict[str, tuple[str, str]] = {
     "madison": ("Madison MMF", "mmf"),
     "jubilee": ("Jubilee MMF", "mmf"),
     "mali": ("Mali", "mmf"),
+    "jubilee": ("Jubilee MMF", "mmf"),
+    "mali": ("Mali", "mmf"),
+    "cytonn": ("Cytonn MMF", "mmf"),
 }
 
 # Substring keywords (lowercase) -> provider key in PROVIDER_ACCOUNTS
@@ -43,6 +46,9 @@ MMF_ALIASES: tuple[tuple[str, str], ...] = (
     ("madison", "madison"),
     ("jubilee", "jubilee"),
     ("mali", "mali"),
+    ("jubilee", "jubilee"),
+    ("mali", "mali"),
+    ("cytonn", "cytonn"),
 )
 
 UNCATEGORISED = "Uncategorised"
