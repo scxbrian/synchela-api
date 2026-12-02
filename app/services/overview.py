@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app.services import chart
 from app.services.ledger_view import list_transactions
-from app.services.periods import Period, periods_for
+from app.services.periods import Period, periods_for_granularity
 
 # Contract "type" values. Money market funds are savings products from the user's point of view.
 ACCOUNT_TYPES = {"mpesa": "mpesa", "bank": "bank", "cash": "cash", "savings": "savings", "mmf": "savings"}
@@ -124,24 +124,48 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int
     return shown, liquid_total, saved_total
 
 
-def build_overview(db: Any, user_id: UUID, month: str, today: date, recent: int = 5) -> dict:
-    current, previous = periods_for(month, today)
+def build_overview(
+    db: Any,
+    user_id: UUID,
+    today: date,
+    *,
+    granularity: str = "month",
+    anchor: date | None = None,
+    recent: int = 5,
+) -> dict:
+    resolved_anchor = anchor or today
+    earliest: date | None = None
+    if granularity == "all":
+        earliest = db.execute(
+            text("SELECT MIN(occurred_on) FROM transactions WHERE user_id = :u AND kind <> 'opening'"),
+            {"u": user_id},
+        ).scalar_one_or_none()
+
+    current, previous = periods_for_granularity(granularity, resolved_anchor, today, earliest=earliest)
     accounts, total_balance, total_saved = _accounts(db, user_id, today)
 
-    # "No earlier data" is different from "earlier data that happens to be zero".
-    has_history = db.execute(
-        text("SELECT EXISTS (SELECT 1 FROM transactions WHERE user_id = :u AND occurred_on < :start)"),
-        {"u": user_id, "start": current.start},
-    ).scalar_one()
+    has_history = False
+    if previous is not None:
+        has_history = bool(
+            db.execute(
+                text("SELECT EXISTS (SELECT 1 FROM transactions WHERE user_id = :u AND occurred_on < :start)"),
+                {"u": user_id, "start": current.start},
+            ).scalar_one()
+        )
 
     recent_rows, _ = list_transactions(db, user_id, current, limit=recent)
     return {
-        "month": month,
+        "granularity": granularity,
+        "anchor_date": resolved_anchor.isoformat(),
+        "month": resolved_anchor.strftime("%Y-%m"),
         "period": current.as_json(),
-        "previous_period": previous.as_json(),
+        "previous_period": previous.as_json() if previous else None,
         "total_balance_minor": total_balance,
         "total_saved_minor": total_saved,
         "accounts": accounts,
-        "summary": {**_flows(db, user_id, current), "previous": _flows(db, user_id, previous) if has_history else None},
+        "summary": {
+            **_flows(db, user_id, current),
+            "previous": _flows(db, user_id, previous) if (previous and has_history) else None,
+        },
         "recent_transactions": recent_rows,
     }

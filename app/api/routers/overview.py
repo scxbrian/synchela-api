@@ -10,7 +10,14 @@ from app.core.db import get_db
 from app.services import chart, ledger_view, reconcile
 from app.services.auth import AuthUser
 from app.services.overview import build_overview
-from app.services.periods import MONTH_PATTERN, parse_month, whole_month
+from app.services.periods import (
+    DATE_PATTERN,
+    GRANULARITY_PATTERN,
+    MONTH_PATTERN,
+    parse_iso_date,
+    parse_month,
+    whole_month,
+)
 
 router = APIRouter(tags=["read"])
 
@@ -22,12 +29,21 @@ def _month(month: str | None) -> tuple[str, date]:
 
 @router.get("/overview")
 def overview(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
     month: str | None = Query(None, pattern=MONTH_PATTERN),
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    month, today = _month(month)
-    return build_overview(db, user.id, month, today)
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
+    return build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
 
 
 @router.get("/transactions")
