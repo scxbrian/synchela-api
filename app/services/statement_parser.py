@@ -46,19 +46,18 @@ _TITLE_RULES = (
 )
 
 _MONTHS = {
-    "jan": 1,
-    "feb": 2,
-    "mar": 3,
-    "apr": 4,
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
     "may": 5,
-    "jun": 6,
-    "jul": 7,
-    "aug": 8,
-    "sep": 9,
-    "sept": 9,
-    "oct": 10,
-    "nov": 11,
-    "dec": 12,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
 }
 
 SUPPORTED_PROVIDERS: tuple[dict[str, str], ...] = (
@@ -275,8 +274,13 @@ _ETICA_SKIP_PREFIXES = (
 
 def _parse_etica(raw_text: str) -> list[StatementRow]:
     holder_phones = _extract_holder_phones(raw_text)
-    # Stitch broken date wraps across lines (e.g. "Aug. 1\n, 2026", "25, 2026\nAug.", "Nov.\n10, 2026")
-    joined = re.sub(r"\n(?=[,\d]{1,6}\s*,|\d{4}\b|[A-Z][a-z]{2,8}\.?\b)", " ", raw_text)
+    # Only stitch genuinely split dates across newlines:
+    # 1) "Aug. 1\n, 2026" -> "Aug. 1, 2026"
+    joined = re.sub(r"\n\s*(,\s*\d{4}\b)", r"\1", raw_text)
+    # 2) "Nov.\n10, 2026" -> "Nov. 10, 2026"
+    joined = re.sub(r"(\b[A-Z][a-z]{2,8}\.)\s*\n\s*(\d{1,2}\s*,\s*\d{4}\b)", r"\1 \2", joined)
+    # 3) "25, 2026\nAug." -> "25, 2026 Aug."
+    joined = re.sub(r"(\b\d{1,2}\s*,\s*\d{4})\s*\n\s*([A-Z][a-z]{2,8}\.?)(?=\s|\n)", r"\1 \2", joined)
 
     records: list[str] = []
     cur: list[str] = []
@@ -356,12 +360,13 @@ def _parse_etica(raw_text: str) -> list[StatementRow]:
         )
     return rows
 
-
-_COOP_ROW_START = re.compile(r"^(\d{1,2})[-]?([A-Za-z]{3})[-]{1,2}(\d{2,4})\s+(.*)$")
-_COOP_DATE_TOK = re.compile(r"^\d{1,2}[-]?[A-Za-z]{3}[-]{1,2}\d{2,4}$")
+_COOP_DATE_PAT = r"\d{1,2}[-]?[A-Za-z]{3}[-]{1,2}\d{2,4}"
+_COOP_ROW_START = re.compile(rf"^({_COOP_DATE_PAT})\s+(.*)$")
+_COOP_DATE_TOK = re.compile(rf"^{_COOP_DATE_PAT}$")
 _COOP_SKIP_PREFIXES = (
     "Printed On:",
     "Printed From:",
+    "Page:",
     "Page ",
     "Co-operative Bank",
     "End of Report",
@@ -375,9 +380,14 @@ _COOP_SKIP_PREFIXES = (
 def _parse_coop(raw_text: str) -> list[StatementRow]:
     holder_phones = _extract_holder_phones(raw_text)
 
+    # Separate glued trailing dates after balances: "-140.1011-May-26" -> "-140.10\n11-May-26"
+    normalized = re.sub(rf"(-?\d{{1,3}}(?:,\d{{3}})*\.\d{{2}})({_COOP_DATE_PAT})", r"\1\n\2", raw_text)
+    # Separate two glued dates: "31-Mar-2631-Mar-26" -> "31-Mar-26 31-Mar-26"
+    normalized = re.sub(rf"({_COOP_DATE_PAT})({_COOP_DATE_PAT})", r"\1 \2", normalized)
+
     records: list[str] = []
     cur: list[str] = []
-    for raw_ln in raw_text.splitlines():
+    for raw_ln in normalized.splitlines():
         ln = " ".join(raw_ln.replace("|", " ").split())
         if not ln:
             continue
@@ -395,7 +405,11 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
         m = _COOP_ROW_START.match(rec)
         if not m:
             continue
-        d_s, mon_s, y_s, rest = m.groups()
+        dt_raw, rest = m.groups()
+        dm = re.match(r"^(\d{1,2})[-]?([A-Za-z]{3})[-]{1,2}(\d{2,4})$", dt_raw)
+        if not dm:
+            continue
+        d_s, mon_s, y_s = dm.groups()
         mon = _MONTHS.get(mon_s.lower())
         if not mon:
             continue
@@ -405,12 +419,17 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
         except ValueError:
             continue
 
-        # Normalize wrapped trailing minus signs like "130.00 -" -> "-130.00"
-        rest = re.sub(r"(\d+\.\d{2})\s+-(?=\s+-?\d{1,3}(?:,\d{3})*\.\d{2}$)", r"-\1", rest)
+        # Normalize standalone sign tokens ("- 200.00" -> "-200.00", "+ 100.00" -> "+100.00", "130.00 -" -> "-130.00")
+        rest = re.sub(r"(?:^|\s)([+-])\s+(\d{1,3}(?:,\d{3})*\.\d{2})", r" \1\2", rest)
+        rest = re.sub(r"(\d{1,3}(?:,\d{3})*\.\d{2})\s+-(?=\s+-?\d{1,3}(?:,\d{3})*\.\d{2}$)", r"-\1", rest)
+
         tokens = rest.split()
         # Strip duplicate Value Date token if it immediately follows Date
         if tokens and _COOP_DATE_TOK.match(tokens[0]):
             tokens.pop(0)
+        # Strip trailing Value Date token if it appeared at end of line
+        if tokens and _COOP_DATE_TOK.match(tokens[-1]):
+            tokens.pop()
 
         nums: list[str] = []
         while tokens and len(nums) < 2 and _SIGNED_MONEY_TOK.match(tokens[-1]):
@@ -423,7 +442,6 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
         ref_tok = ""
         if len(tokens) > 1 and re.match(r"^[A-Z0-9]{8,22}$", tokens[-1]):
             ref_tok = tokens.pop()
-        # Also strip trailing Value Date token if it wrapped right before Ref Number
         if len(tokens) > 1 and _COOP_DATE_TOK.match(tokens[-1]):
             tokens.pop()
 
@@ -439,7 +457,7 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
 
         low = narr.lower()
         inflow = raw_val.startswith("+") or (not raw_val.startswith("-") and low.startswith("rev:"))
-        mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:-|$)", ref_tok or narr)
+        mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:[~-]|$)", ref_tok or narr)
         ref = (
             mpesa_code_match.group(1)
             if mpesa_code_match
@@ -458,17 +476,16 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
             StatementRow(
                 reference=ref,
                 occurred_at=occ + timedelta(seconds=idx % 60),
-                title=narr[:180],
+                title=narr.replace("~", " ")[:180],
                 kind=kind,
                 amount_minor=amt,
                 balance_minor=bal,
-                note=narr[:450],
+                note=narr.replace("~", " ")[:450],
                 target_provider=target_prov,
                 inflow=inflow,
             )
         )
     return rows
-
 
 _ADAPTERS = {
     "mpesa": _parse_mpesa,
