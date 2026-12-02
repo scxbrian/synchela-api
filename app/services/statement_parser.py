@@ -360,6 +360,7 @@ def _parse_etica(raw_text: str) -> list[StatementRow]:
         )
     return rows
 
+
 _COOP_DATE_PAT = r"\d{1,2}[-]?[A-Za-z]{3}[-]{1,2}\d{2,4}"
 _COOP_ROW_START = re.compile(rf"^({_COOP_DATE_PAT})\s+(.*)$")
 _COOP_DATE_TOK = re.compile(rf"^{_COOP_DATE_PAT}$")
@@ -487,6 +488,7 @@ def _parse_coop(raw_text: str) -> list[StatementRow]:
         )
     return rows
 
+
 _ADAPTERS = {
     "mpesa": _parse_mpesa,
     "etica": _parse_etica,
@@ -519,63 +521,27 @@ def _live_balance_minor(db: Any, user_id: UUID, acct_id: UUID, today) -> int:
 def _reanchor_opening_balance(
     db: Any, user_id: UUID, acct_id: UUID, target_live_minor: int, earliest_at: datetime, today
 ) -> None:
-    """Keep today's live balance fixed by absorbing historical net delta into the opening anchor."""
-    non_opening_sum = int(
-        db.execute(
-            text(
-                "SELECT COALESCE(SUM(e.amount_minor), 0)"
-                " FROM entries e JOIN transactions t ON t.id = e.transaction_id"
-                " WHERE e.user_id = :u AND e.ledger_account_id = :a"
-                "   AND t.occurred_on <= :today AND t.kind <> 'opening'"
-            ),
-            {"u": user_id, "a": acct_id, "today": today},
-        ).scalar_one()
-    )
-    desired_opening = target_live_minor - non_opening_sum
-    opening_tx = db.execute(
-        text(
-            "SELECT t.id, t.occurred_at FROM transactions t"
-            " JOIN entries e ON e.transaction_id = t.id"
-            " WHERE t.user_id = :u AND e.ledger_account_id = :a AND t.kind = 'opening'"
-            " ORDER BY t.occurred_at ASC LIMIT 1"
-        ),
-        {"u": user_id, "a": acct_id},
-    ).one_or_none()
-
-    anchor_at = earliest_at - timedelta(days=1)
-    if opening_tx is None:
-        if desired_opening == 0:
-            return
-        equity_id = chart.get_or_create_account(db, user_id, "Opening Balances", "equity")
-        tx_id = db.execute(
-            text(
-                "INSERT INTO transactions (user_id, occurred_at, kind, title, source, source_provider)"
-                " VALUES (:u, :at, 'opening', 'Opening balance', 'system', 'anchor') RETURNING id"
-            ),
-            {"u": user_id, "at": anchor_at},
-        ).scalar_one()
-        db.execute(
-            text(
-                "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
-                " VALUES (:u, :t, :a, :m), (:u, :t, :eq, :neg)"
-            ),
-            {"u": user_id, "t": tx_id, "a": acct_id, "m": desired_opening, "eq": equity_id, "neg": -desired_opening},
-        )
+    """Keep today's live balance fixed via an append-only opening anchor adjustment."""
+    current_live = _live_balance_minor(db, user_id, acct_id, today)
+    delta = target_live_minor - current_live
+    if delta == 0:
         return
 
+    anchor_at = earliest_at - timedelta(days=1)
     equity_id = chart.get_or_create_account(db, user_id, "Opening Balances", "equity")
-    if opening_tx.occurred_at > anchor_at:
-        db.execute(
-            text("UPDATE transactions SET occurred_at = :at WHERE id = :tid"),
-            {"at": anchor_at, "tid": opening_tx.id},
-        )
+    tx_id = db.execute(
+        text(
+            "INSERT INTO transactions (user_id, occurred_at, kind, title, source, source_provider)"
+            " VALUES (:u, :at, 'opening', 'Opening balance', 'system', 'anchor') RETURNING id"
+        ),
+        {"u": user_id, "at": anchor_at},
+    ).scalar_one()
     db.execute(
-        text("UPDATE entries SET amount_minor = :m WHERE transaction_id = :tid AND ledger_account_id = :a"),
-        {"m": desired_opening, "tid": opening_tx.id, "a": acct_id},
-    )
-    db.execute(
-        text("UPDATE entries SET amount_minor = :neg WHERE transaction_id = :tid AND ledger_account_id = :eq"),
-        {"neg": -desired_opening, "tid": opening_tx.id, "eq": equity_id},
+        text(
+            "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+            " VALUES (:u, :t, :a, :m), (:u, :t, :eq, :neg)"
+        ),
+        {"u": user_id, "t": tx_id, "a": acct_id, "m": delta, "eq": equity_id, "neg": -delta},
     )
 
 
@@ -661,24 +627,36 @@ def import_pdf_statement(
 
         existing = db.execute(
             text(
-                "SELECT id, source_provider FROM transactions"
+                "SELECT id, source_provider, title FROM transactions"
                 " WHERE user_id = :u AND external_ref = :ref"
             ),
             {"u": user_id, "ref": r.reference},
         ).one_or_none()
 
         if existing is not None:
-            if existing.source_provider in (None, provider_key):
+            if existing.source_provider not in (None, provider_key):
+                dupes += 1
+                continue
+
+            cur_entries = sorted(
+                (row.ledger_account_id, int(row.amount_minor))
+                for row in db.execute(
+                    text("SELECT ledger_account_id, amount_minor FROM entries WHERE transaction_id = :tid"),
+                    {"tid": existing.id},
+                )
+            )
+            want_entries = sorted(entries)
+
+            if cur_entries == want_entries:
+                # Entries already match — update only mutable metadata allowed by transactions_guard_update()
                 db.execute(
                     text(
                         "UPDATE transactions"
-                        " SET occurred_at = :at, kind = :k, title = :t, note = :n,"
-                        "     source = 'import', source_provider = :sp, counterparty_name = :cn"
+                        " SET title = :t, note = COALESCE(:n, note), source_provider = :sp,"
+                        "     counterparty_name = COALESCE(counterparty_name, :cn)"
                         " WHERE id = :tid"
                     ),
                     {
-                        "at": r.occurred_at,
-                        "k": tx_kind,
                         "t": safe_title,
                         "n": r.note,
                         "sp": provider_key,
@@ -686,18 +664,44 @@ def import_pdf_statement(
                         "tid": existing.id,
                     },
                 )
-                db.execute(text("DELETE FROM entries WHERE transaction_id = :tid"), {"tid": existing.id})
-                db.execute(
-                    text(
-                        "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
-                        " VALUES (:u, :t, :a, :m)"
-                    ),
-                    [{"u": user_id, "t": existing.id, "a": a, "m": amt} for a, amt in entries],
-                )
                 overwritten += 1
-            else:
+                continue
+
+            # Amounts or accounts differ — post an append-only reversal and insert the authoritative row
+            replacement_ref = f"{r.reference}#stmt"
+            already_replaced = db.execute(
+                text("SELECT 1 FROM transactions WHERE user_id = :u AND external_ref = :ref"),
+                {"u": user_id, "ref": replacement_ref},
+            ).scalar_one_or_none()
+            if already_replaced:
                 dupes += 1
-            continue
+                continue
+
+            rev_id = db.execute(
+                text(
+                    "INSERT INTO transactions"
+                    " (user_id, occurred_at, kind, title, note, source, source_provider, reversal_of)"
+                    " VALUES (:u, :at, 'reversal', :t, :n, 'import', :sp, :rev_of) RETURNING id"
+                ),
+                {
+                    "u": user_id,
+                    "at": r.occurred_at,
+                    "t": f"Reversal: {existing.title}"[:180],
+                    "n": f"Superseded by {provider_key} statement ({r.reference})",
+                    "sp": provider_key,
+                    "rev_of": existing.id,
+                },
+            ).scalar_one()
+            db.execute(
+                text(
+                    "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+                    " VALUES (:u, :t, :a, :m)"
+                ),
+                [{"u": user_id, "t": rev_id, "a": a, "m": -amt} for a, amt in cur_entries],
+            )
+            r_ref = replacement_ref
+        else:
+            r_ref = r.reference
 
         tx_id = db.execute(
             text(
@@ -712,7 +716,7 @@ def import_pdf_statement(
                 "t": safe_title,
                 "n": r.note,
                 "sp": provider_key,
-                "ref": r.reference,
+                "ref": r_ref,
                 "cn": r.counterparty,
             },
         ).scalar_one()
@@ -723,7 +727,10 @@ def import_pdf_statement(
             ),
             [{"u": user_id, "t": tx_id, "a": a, "m": amt} for a, amt in entries],
         )
-        imported += 1
+        if existing is not None:
+            overwritten += 1
+        else:
+            imported += 1
 
     latest_bal = next((r.balance_minor for r in reversed(parsed_rows) if r.balance_minor is not None), None)
     earliest_at = parsed_rows[0].occurred_at
