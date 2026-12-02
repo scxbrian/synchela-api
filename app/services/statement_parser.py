@@ -26,14 +26,40 @@ BATCH_SIZE = 500
 REQUESTS_DIR = Path(os.getenv("PROVIDER_REQUESTS_DIR", "/tmp/synchela_provider_requests"))
 
 _MONEY = re.compile(r"^-?\d{1,3}(?:,\d{3})*(?:\.\d{2})$|^-?\d+(?:\.\d{2})$")
+_SIGNED_MONEY_TOK = re.compile(r"^\(?[+-]?\d{1,3}(?:,\d{3})*(?:\.\d{2})\)?$")
 _MPESA_RE = re.compile(r"^([A-Z0-9]{10})\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$")
-_FEE_WORDS = ("charge", "tariff", "excise duty", "withdrawal fee", "transaction fee", "annual fe", "commission")
+_FEE_WORDS = (
+    "charge",
+    "tariff",
+    "excise duty",
+    "withdrawal fee",
+    "transaction fee",
+    "annual fe",
+    "commission",
+    "card issuing fee",
+)
 _TITLE_RULES = (
     (r"^Customer Transfer to\s+(.+)$", "Sent to "),
     (r"^Funds received from\s+(.+)$", "Received from "),
     (r"^(?:Pay Bill|Merchant Payment)(?:\s+Online)?\s+to\s+(.+)$", ""),
     (r"^Customer Withdrawal At\s+(.+)$", "Cash withdrawal · "),
 )
+
+_MONTHS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "sept": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
 
 SUPPORTED_PROVIDERS: tuple[dict[str, str], ...] = (
     {"key": "mpesa", "name": "Safaricom M-Pesa", "category": "mobile_money"},
@@ -99,6 +125,21 @@ def _signed_minor(raw: str) -> int | None:
     return -val if neg else val
 
 
+def _extract_holder_phones(raw_text: str) -> set[str]:
+    """Extract normalized 9-digit Kenyan phone suffixes (e.g. '705984412') from statement headers."""
+    phones: set[str] = set()
+    for m in re.finditer(r"(?:\+?254|0)([17]\d{8})\b", raw_text[:1000]):
+        phones.add(m.group(1))
+    return phones
+
+
+def _contains_holder_phone(text_val: str, holder_phones: set[str]) -> bool:
+    if not holder_phones:
+        return False
+    digits_only = re.sub(r"\D", "", text_val)
+    return any(p in digits_only for p in holder_phones)
+
+
 def extract_pdf_text(pdf_bytes: bytes, password: str | None = None) -> str:
     if not pdf_bytes or len(pdf_bytes) > MAX_BYTES or not pdf_bytes.lstrip().startswith(b"%PDF"):
         raise StatementParseError("Invalid or oversized PDF file (max 10 MB).")
@@ -162,7 +203,7 @@ def _parse_mpesa(raw_text: str) -> list[StatementRow]:
         records.append(" ".join(cur))
 
     rows: list[StatementRow] = []
-    for idx, rec in enumerate(records):
+    for rec in records:
         m = _MPESA_RE.match(rec)
         if not m:
             continue
@@ -212,52 +253,72 @@ def _parse_mpesa(raw_text: str) -> list[StatementRow]:
     return rows
 
 
-_ETICA_DATE_1 = re.compile(r"^([A-Z][a-z]{2,8}\.?)\s+(\d{1,2})\s*,\s*(\d{4})$")
-_ETICA_DATE_2 = re.compile(r"^(\d{1,2})\s*,\s*(\d{4})\s+([A-Z][a-z]{2,8}\.?)$")
-_MONTHS = {
-    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
-}
-
-
-def _parse_etica_date(tok: str) -> datetime | None:
-    clean = " ".join(tok.split())
-    m = _ETICA_DATE_1.match(clean)
-    if m:
-        mon_s, d_s, y_s = m.groups()
-    else:
-        m2 = _ETICA_DATE_2.match(clean)
-        if not m2:
-            return None
-        d_s, y_s, mon_s = m2.groups()
-    mon = _MONTHS.get(mon_s.rstrip(".").lower())
-    if not mon:
-        return None
-    try:
-        return datetime(int(y_s), mon, int(d_s), 12, 0, tzinfo=NAIROBI)
-    except ValueError:
-        return None
+_ETICA_ROW_START = re.compile(
+    r"^(?:([A-Z][a-z]{2,8}\.?)\s+(\d{1,2})\s*,\s*(\d{4})|(\d{1,2})\s*,\s*(\d{4})\s+([A-Z][a-z]{2,8}\.?))\s+(.*)$"
+)
+_ETICA_SKIP_PREFIXES = (
+    "Date ",
+    "Kindly ",
+    "Thank you",
+    "Yours ",
+    "Etica",
+    "Suite ",
+    "P.O. ",
+    "fundops@",
+    "www.",
+    "RE:",
+    "Dear ",
+    "Account Number:",
+    "imagine more",
+)
 
 
 def _parse_etica(raw_text: str) -> list[StatementRow]:
-    # Etica statements use pipe-delimited or line-wrapped cells: Date | Narration | Inflow | Withdrawal | Net Interest | Balance
-    flat = re.sub(r"\n(?=[,\dA-Za-z]{1,8}\n)", " ", raw_text)
+    holder_phones = _extract_holder_phones(raw_text)
+    # Stitch broken date wraps across lines (e.g. "Aug. 1\n, 2026", "25, 2026\nAug.", "Nov.\n10, 2026")
+    joined = re.sub(r"\n(?=[,\d]{1,6}\s*,|\d{4}\b|[A-Z][a-z]{2,8}\.?\b)", " ", raw_text)
+
+    records: list[str] = []
+    cur: list[str] = []
+    for raw_ln in joined.splitlines():
+        ln = " ".join(raw_ln.replace("|", " ").split())
+        if not ln:
+            continue
+        if _ETICA_ROW_START.match(ln):
+            if cur:
+                records.append(" ".join(cur))
+            cur = [ln]
+        elif cur and not ln.startswith(_ETICA_SKIP_PREFIXES):
+            cur.append(ln)
+    if cur:
+        records.append(" ".join(cur))
+
     rows: list[StatementRow] = []
-    for idx, line in enumerate(flat.splitlines()):
-        if "|" not in line:
+    for idx, rec in enumerate(records):
+        m = _ETICA_ROW_START.match(rec)
+        if not m:
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 5:
+        mon1, d1, y1, d2, y2, mon2, rest = m.groups()
+        mon_s = mon1 or mon2
+        d_s = d1 or d2
+        y_s = y1 or y2
+        mon = _MONTHS.get(mon_s.rstrip(".").lower())
+        if not mon:
             continue
-        occ = _parse_etica_date(parts[0])
-        if not occ:
+        try:
+            occ = datetime(int(y_s), mon, int(d_s), 12, 0, tzinfo=NAIROBI)
+        except ValueError:
             continue
-        narr = " ".join(parts[1].split())
-        if not narr or narr.lower().startswith("total"):
+
+        tokens = rest.split()
+        nums: list[str] = []
+        while tokens and len(nums) < 3 and _SIGNED_MONEY_TOK.match(tokens[-1]):
+            nums.append(tokens.pop())
+        nums.reverse()
+        narr = " ".join(tokens).strip()
+        if len(nums) < 2 or not narr or narr.lower().startswith("total"):
             continue
-        nums = [p for p in parts[2:] if p]
-        if len(nums) < 2:
-            continue
+
         bal = _signed_minor(nums[-1])
         val_tok = nums[0]
         amt = _minor(val_tok) or 0
@@ -274,6 +335,8 @@ def _parse_etica(raw_text: str) -> list[StatementRow]:
             kind, title, target_prov, inflow = "transfer", "Invested in Etica", "mpesa", True
         elif low.startswith("withdrawal"):
             kind, title, target_prov, inflow = "transfer", "Withdrawn from Etica", "mpesa", False
+        elif low.startswith("send money") and _contains_holder_phone(narr, holder_phones):
+            kind, title, target_prov, inflow = "transfer", "Withdrawn from Etica to M-Pesa", "mpesa", False
         else:
             kind, title, target_prov, inflow = ("expense" if is_withdrawal else "income"), narr, None, not is_withdrawal
 
@@ -294,52 +357,97 @@ def _parse_etica(raw_text: str) -> list[StatementRow]:
     return rows
 
 
-_COOP_DATE = re.compile(r"^(\d{1,2})[-]?([A-Za-z]{3})[-]{1,2}(\d{2,4})$")
-
-
-def _parse_coop_date(tok: str) -> datetime | None:
-    m = _COOP_DATE.match(tok.strip())
-    if not m:
-        return None
-    d_s, mon_s, y_s = m.groups()
-    mon = _MONTHS.get(mon_s.lower())
-    if not mon:
-        return None
-    year = int(y_s) + (2000 if len(y_s) == 2 else 0)
-    try:
-        return datetime(year, mon, int(d_s), 12, 0, tzinfo=NAIROBI)
-    except ValueError:
-        return None
+_COOP_ROW_START = re.compile(r"^(\d{1,2})[-]?([A-Za-z]{3})[-]{1,2}(\d{2,4})\s+(.*)$")
+_COOP_DATE_TOK = re.compile(r"^\d{1,2}[-]?[A-Za-z]{3}[-]{1,2}\d{2,4}$")
+_COOP_SKIP_PREFIXES = (
+    "Printed On:",
+    "Printed From:",
+    "Page ",
+    "Co-operative Bank",
+    "End of Report",
+    "* Kindly",
+    "Contact the bank",
+    "Date Value Date",
+    "Date Transaction Details",
+)
 
 
 def _parse_coop(raw_text: str) -> list[StatementRow]:
+    holder_phones = _extract_holder_phones(raw_text)
+
+    records: list[str] = []
+    cur: list[str] = []
+    for raw_ln in raw_text.splitlines():
+        ln = " ".join(raw_ln.replace("|", " ").split())
+        if not ln:
+            continue
+        if _COOP_ROW_START.match(ln):
+            if cur:
+                records.append(" ".join(cur))
+            cur = [ln]
+        elif cur and not ln.startswith(_COOP_SKIP_PREFIXES):
+            cur.append(ln)
+    if cur:
+        records.append(" ".join(cur))
+
     rows: list[StatementRow] = []
-    for idx, line in enumerate(raw_text.splitlines()):
-        if "|" not in line:
+    for idx, rec in enumerate(records):
+        m = _COOP_ROW_START.match(rec)
+        if not m:
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 6:
+        d_s, mon_s, y_s, rest = m.groups()
+        mon = _MONTHS.get(mon_s.lower())
+        if not mon:
             continue
-        occ = _parse_coop_date(parts[0])
-        if not occ:
+        year = int(y_s) + (2000 if len(y_s) == 2 else 0)
+        try:
+            occ = datetime(year, mon, int(d_s), 12, 0, tzinfo=NAIROBI)
+        except ValueError:
             continue
-        narr = " ".join(parts[2].split())
-        ref_raw = " ".join(parts[3].split())
-        bal = _signed_minor(parts[-1])
-        money_cells = [c for c in parts[4:-1] if c and c != "-"]
-        if not money_cells:
+
+        # Normalize wrapped trailing minus signs like "130.00 -" -> "-130.00"
+        rest = re.sub(r"(\d+\.\d{2})\s+-(?=\s+-?\d{1,3}(?:,\d{3})*\.\d{2}$)", r"-\1", rest)
+        tokens = rest.split()
+        # Strip duplicate Value Date token if it immediately follows Date
+        if tokens and _COOP_DATE_TOK.match(tokens[0]):
+            tokens.pop(0)
+
+        nums: list[str] = []
+        while tokens and len(nums) < 2 and _SIGNED_MONEY_TOK.match(tokens[-1]):
+            nums.append(tokens.pop())
+        nums.reverse()
+        if len(nums) < 2 or not tokens:
             continue
-        raw_val = money_cells[0]
+
+        # Strip Ref Number token at end of details if distinct from narration
+        ref_tok = ""
+        if len(tokens) > 1 and re.match(r"^[A-Z0-9]{8,22}$", tokens[-1]):
+            ref_tok = tokens.pop()
+        # Also strip trailing Value Date token if it wrapped right before Ref Number
+        if len(tokens) > 1 and _COOP_DATE_TOK.match(tokens[-1]):
+            tokens.pop()
+
+        narr = " ".join(tokens).strip()
+        if not narr:
+            continue
+
+        bal = _signed_minor(nums[-1])
+        raw_val = nums[0]
         amt = _minor(raw_val) or 0
         if amt <= 0:
             continue
-        inflow = raw_val.startswith("+")
+
         low = narr.lower()
-        mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:-|$)", ref_raw or narr)
-        ref = mpesa_code_match.group(1) if mpesa_code_match else (
-            "COOP-" + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+        inflow = raw_val.startswith("+") or (not raw_val.startswith("-") and low.startswith("rev:"))
+        mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:-|$)", ref_tok or narr)
+        ref = (
+            mpesa_code_match.group(1)
+            if mpesa_code_match
+            else "COOP-" + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
         )
-        if "mpesac2b" in low or "transfer to m-pesa 254705984412" in low:
+
+        is_own_mpesa_out = "transfer to m-pesa" in low and _contains_holder_phone(low, holder_phones)
+        if "mpesac2b" in low or is_own_mpesa_out:
             kind, target_prov = "transfer", "mpesa"
         elif any(w in low for w in _FEE_WORDS):
             kind, target_prov = "fee", None
@@ -391,7 +499,9 @@ def _live_balance_minor(db: Any, user_id: UUID, acct_id: UUID, today) -> int:
     )
 
 
-def _reanchor_opening_balance(db: Any, user_id: UUID, acct_id: UUID, target_live_minor: int, earliest_at: datetime, today) -> None:
+def _reanchor_opening_balance(
+    db: Any, user_id: UUID, acct_id: UUID, target_live_minor: int, earliest_at: datetime, today
+) -> None:
     """Keep today's live balance fixed by absorbing historical net delta into the opening anchor."""
     non_opening_sum = int(
         db.execute(
@@ -506,7 +616,11 @@ def import_pdf_statement(
 
         if r.kind == "transfer" and r.target_provider:
             peer_id = chart.provider_account(db, user_id, r.target_provider)
-            entries = [(peer_id, -r.amount_minor), (acct_id, r.amount_minor)] if r.inflow else [(acct_id, -r.amount_minor), (peer_id, r.amount_minor)]
+            entries = (
+                [(peer_id, -r.amount_minor), (acct_id, r.amount_minor)]
+                if r.inflow
+                else [(acct_id, -r.amount_minor), (peer_id, r.amount_minor)]
+            )
             tx_kind = "transfer"
         elif r.kind == "fee":
             entries, tx_kind = [(acct_id, -r.amount_minor), (fees_acct, r.amount_minor)], "expense"
@@ -519,7 +633,11 @@ def import_pdf_statement(
                 air_acct
                 if safe_title == "Airtime"
                 else categorizer.resolve_expense_category(
-                    db, user_id, tx_kind="statement.expense", counterparty=r.counterparty or safe_title, counterparty_ref=None
+                    db,
+                    user_id,
+                    tx_kind="statement.expense",
+                    counterparty=r.counterparty or safe_title,
+                    counterparty_ref=None,
                 )
             )
             entries, tx_kind = [(acct_id, -r.amount_minor), (exp_target or exp_uncat, r.amount_minor)], "expense"
@@ -553,7 +671,10 @@ def import_pdf_statement(
                 )
                 db.execute(text("DELETE FROM entries WHERE transaction_id = :tid"), {"tid": existing.id})
                 db.execute(
-                    text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+                    text(
+                        "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+                        " VALUES (:u, :t, :a, :m)"
+                    ),
                     [{"u": user_id, "t": existing.id, "a": a, "m": amt} for a, amt in entries],
                 )
                 overwritten += 1
@@ -579,7 +700,10 @@ def import_pdf_statement(
             },
         ).scalar_one()
         db.execute(
-            text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+            text(
+                "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+                " VALUES (:u, :t, :a, :m)"
+            ),
             [{"u": user_id, "t": tx_id, "a": a, "m": amt} for a, amt in entries],
         )
         imported += 1
