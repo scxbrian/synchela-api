@@ -1,35 +1,46 @@
-"""Zero-retention M-Pesa and bank PDF statement parser (in-memory only)."""
+"""Provider-keyed PDF statement parser with same-source upsert & live-balance anchor lock."""
 
 from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
 from sqlalchemy import text
 
-from app.services import chart
+from app.core.clock import today_nairobi
+from app.services import categorizer, chart
 
 NAIROBI = ZoneInfo("Africa/Nairobi")
 MAX_BYTES = 10 * 1024 * 1024
 BATCH_SIZE = 500
+REQUESTS_DIR = Path(os.getenv("PROVIDER_REQUESTS_DIR", "/tmp/synchela_provider_requests"))
+
 _MONEY = re.compile(r"^-?\d{1,3}(?:,\d{3})*(?:\.\d{2})$|^-?\d+(?:\.\d{2})$")
 _MPESA_RE = re.compile(r"^([A-Z0-9]{10})\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$")
-_BANK_RE = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\s+(.*)$")
-_FEE_WORDS = ("charge", "tariff", "excise duty", "withdrawal fee", "transaction fee")
+_FEE_WORDS = ("charge", "tariff", "excise duty", "withdrawal fee", "transaction fee", "annual fe", "commission")
 _TITLE_RULES = (
     (r"^Customer Transfer to\s+(.+)$", "Sent to "),
     (r"^Funds received from\s+(.+)$", "Received from "),
     (r"^(?:Pay Bill|Merchant Payment)(?:\s+Online)?\s+to\s+(.+)$", ""),
     (r"^Customer Withdrawal At\s+(.+)$", "Cash withdrawal · "),
 )
+
+SUPPORTED_PROVIDERS: tuple[dict[str, str], ...] = (
+    {"key": "mpesa", "name": "Safaricom M-Pesa", "category": "mobile_money"},
+    {"key": "etica", "name": "Etica Capital MMF", "category": "mmf"},
+    {"key": "coop", "name": "Co-operative Bank", "category": "bank"},
+)
+_PROVIDER_META = {p["key"]: p for p in SUPPORTED_PROVIDERS}
 
 
 class StatementParseError(ValueError):
@@ -41,11 +52,13 @@ class StatementRow:
     reference: str
     occurred_at: datetime
     title: str
-    kind: str  # income | expense | transfer | fee
+    kind: str  # income | expense | transfer | fee | interest
     amount_minor: int
     balance_minor: int | None = None
     note: str | None = None
     counterparty: str | None = None
+    target_provider: str | None = None
+    inflow: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,19 +68,35 @@ class ImportSummary:
     account_name: str
     parsed_rows: int
     imported: int
+    overwritten: int
     duplicates_skipped: int
     failed_rows: int
     latest_balance_minor: int | None
 
 
+def list_supported_providers() -> list[dict[str, str]]:
+    return [dict(p) for p in SUPPORTED_PROVIDERS]
+
+
 def _minor(raw: str) -> int | None:
-    s = raw.replace(",", "").strip()
+    s = raw.replace(",", "").replace("(", "").replace(")", "").strip()
     if not s or s in ("-", "--"):
         return None
     try:
         return abs(int((Decimal(s) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
     except InvalidOperation:
         return None
+
+
+def _signed_minor(raw: str) -> int | None:
+    s = raw.replace(",", "").strip()
+    if not s or s in ("-", "--"):
+        return None
+    neg = s.startswith("-") or (s.startswith("(") and s.endswith(")"))
+    val = _minor(s)
+    if val is None:
+        return None
+    return -val if neg else val
 
 
 def extract_pdf_text(pdf_bytes: bytes, password: str | None = None) -> str:
@@ -106,6 +135,8 @@ def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
     if mmf_key:
         mmf_name = chart.provider_name(mmf_key)
         return f"{mmf_name} Transfer", mmf_name, mmf_key
+    if "400200" in clean or "co-op" in clean.lower():
+        return "Co-op Bank Transfer", "Co-op Bank", "coop"
     if clean.lower().startswith("airtime purchase"):
         return "Airtime", None, None
     for pat, prefix in _TITLE_RULES:
@@ -115,7 +146,9 @@ def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
             title = f"{prefix}{target}".strip() if target else clean
             return (title or clean)[:180], (target[:120] or None), None
     return clean[:180], None, None
-def parse_statement_rows(raw_text: str) -> tuple[str, list[StatementRow]]:
+
+
+def _parse_mpesa(raw_text: str) -> list[StatementRow]:
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     records, cur = [], []
     for ln in lines:
@@ -129,7 +162,7 @@ def parse_statement_rows(raw_text: str) -> tuple[str, list[StatementRow]]:
         records.append(" ".join(cur))
 
     rows: list[StatementRow] = []
-    for rec in records:
+    for idx, rec in enumerate(records):
         m = _MPESA_RE.match(rec)
         if not m:
             continue
@@ -154,105 +187,483 @@ def parse_statement_rows(raw_text: str) -> tuple[str, list[StatementRow]]:
             )
         if amt <= 0:
             continue
-        title, cp, is_ziidi = _mpesa_meta(details)
-        kind = "transfer" if is_ziidi else ("fee" if not inflow and any(w in details.lower() for w in _FEE_WORDS) else ("income" if inflow else "expense"))
-        rows.append(StatementRow(receipt, datetime.strptime(ts_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=NAIROBI), title, kind, amt, bal, details[:450] if details != title else None, cp))
+        title, cp, target_prov = _mpesa_meta(details)
+        if target_prov:
+            kind = "transfer"
+        elif not inflow and any(w in details.lower() for w in _FEE_WORDS):
+            kind = "fee"
+        else:
+            kind = "income" if inflow else "expense"
+        occ = datetime.strptime(ts_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=NAIROBI)
+        rows.append(
+            StatementRow(
+                reference=receipt,
+                occurred_at=occ,
+                title=title,
+                kind=kind,
+                amount_minor=amt,
+                balance_minor=bal,
+                note=details[:450] if details != title else None,
+                counterparty=cp,
+                target_provider=target_prov,
+                inflow=inflow,
+            )
+        )
+    return rows
 
-    if rows:
-        return "mpesa", rows
 
-    for ln in lines:
-        m = _BANK_RE.match(ln)
-        if not m:
-            continue
-        dt_s, rest = m.groups()
-        occ = next((datetime.strptime(dt_s, f).replace(hour=12, tzinfo=NAIROBI) for f in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y") if _try_dt(dt_s, f)), None)
-        head, nums = _split_trailing_money(rest.split())
-        if not occ or len(nums) < 2 or not head:
-            continue
-        narr = " ".join(head).strip()
-        amt = (nums[1][1] or nums[0][1] or 0) if len(nums) == 3 else (nums[0][1] or 0)
-        inflow = ((nums[1][1] or 0) > 0) if len(nums) == 3 else not nums[0][0].replace(",", "").startswith("-")
-        if amt > 0:
-            ref = "STMT-" + hashlib.sha256(f"{dt_s}:{narr}:{amt}:{nums[-1][1]}".encode()).hexdigest()[:16].upper()
-            rows.append(StatementRow(ref, occ, narr[:180], "income" if inflow else "expense", amt, nums[-1][1]))
-    return "bank", rows
+_ETICA_DATE_1 = re.compile(r"^([A-Z][a-z]{2,8}\.?)\s+(\d{1,2})\s*,\s*(\d{4})$")
+_ETICA_DATE_2 = re.compile(r"^(\d{1,2})\s*,\s*(\d{4})\s+([A-Z][a-z]{2,8}\.?)$")
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
 
 
-def _try_dt(val: str, fmt: str) -> bool:
+def _parse_etica_date(tok: str) -> datetime | None:
+    clean = " ".join(tok.split())
+    m = _ETICA_DATE_1.match(clean)
+    if m:
+        mon_s, d_s, y_s = m.groups()
+    else:
+        m2 = _ETICA_DATE_2.match(clean)
+        if not m2:
+            return None
+        d_s, y_s, mon_s = m2.groups()
+    mon = _MONTHS.get(mon_s.rstrip(".").lower())
+    if not mon:
+        return None
     try:
-        datetime.strptime(val, fmt)
-        return True
+        return datetime(int(y_s), mon, int(d_s), 12, 0, tzinfo=NAIROBI)
     except ValueError:
-        return False
+        return None
 
 
-def import_pdf_statement(db: Any, user_id: UUID, pdf_bytes: bytes, *, password: str | None = None, account_id: UUID | None = None) -> ImportSummary:
-    provider, parsed_rows = parse_statement_rows(extract_pdf_text(pdf_bytes, password))
+def _parse_etica(raw_text: str) -> list[StatementRow]:
+    # Etica statements use pipe-delimited or line-wrapped cells: Date | Narration | Inflow | Withdrawal | Net Interest | Balance
+    flat = re.sub(r"\n(?=[,\dA-Za-z]{1,8}\n)", " ", raw_text)
+    rows: list[StatementRow] = []
+    for idx, line in enumerate(flat.splitlines()):
+        if "|" not in line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 5:
+            continue
+        occ = _parse_etica_date(parts[0])
+        if not occ:
+            continue
+        narr = " ".join(parts[1].split())
+        if not narr or narr.lower().startswith("total"):
+            continue
+        nums = [p for p in parts[2:] if p]
+        if len(nums) < 2:
+            continue
+        bal = _signed_minor(nums[-1])
+        val_tok = nums[0]
+        amt = _minor(val_tok) or 0
+        if amt <= 0:
+            continue  # Skip 0.00 daily interest rows
+
+        low = narr.lower()
+        is_withdrawal = val_tok.startswith("(") or low.startswith(("withdrawal", "send money", "mpesa fee"))
+        if low.startswith("interest"):
+            kind, title, target_prov, inflow = "interest", "Etica Daily Interest", None, True
+        elif "fee" in low:
+            kind, title, target_prov, inflow = "fee", narr, None, False
+        elif low.startswith("investment"):
+            kind, title, target_prov, inflow = "transfer", "Invested in Etica", "mpesa", True
+        elif low.startswith("withdrawal"):
+            kind, title, target_prov, inflow = "transfer", "Withdrawn from Etica", "mpesa", False
+        else:
+            kind, title, target_prov, inflow = ("expense" if is_withdrawal else "income"), narr, None, not is_withdrawal
+
+        ref = "ETICA-" + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+        rows.append(
+            StatementRow(
+                reference=ref,
+                occurred_at=occ + timedelta(seconds=idx % 60),
+                title=title[:180],
+                kind=kind,
+                amount_minor=amt,
+                balance_minor=bal,
+                note=narr[:450] if narr != title else None,
+                target_provider=target_prov,
+                inflow=inflow,
+            )
+        )
+    return rows
+
+
+_COOP_DATE = re.compile(r"^(\d{1,2})[-]?([A-Za-z]{3})[-]{1,2}(\d{2,4})$")
+
+
+def _parse_coop_date(tok: str) -> datetime | None:
+    m = _COOP_DATE.match(tok.strip())
+    if not m:
+        return None
+    d_s, mon_s, y_s = m.groups()
+    mon = _MONTHS.get(mon_s.lower())
+    if not mon:
+        return None
+    year = int(y_s) + (2000 if len(y_s) == 2 else 0)
+    try:
+        return datetime(year, mon, int(d_s), 12, 0, tzinfo=NAIROBI)
+    except ValueError:
+        return None
+
+
+def _parse_coop(raw_text: str) -> list[StatementRow]:
+    rows: list[StatementRow] = []
+    for idx, line in enumerate(raw_text.splitlines()):
+        if "|" not in line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 6:
+            continue
+        occ = _parse_coop_date(parts[0])
+        if not occ:
+            continue
+        narr = " ".join(parts[2].split())
+        ref_raw = " ".join(parts[3].split())
+        bal = _signed_minor(parts[-1])
+        money_cells = [c for c in parts[4:-1] if c and c != "-"]
+        if not money_cells:
+            continue
+        raw_val = money_cells[0]
+        amt = _minor(raw_val) or 0
+        if amt <= 0:
+            continue
+        inflow = raw_val.startswith("+")
+        low = narr.lower()
+        mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:-|$)", ref_raw or narr)
+        ref = mpesa_code_match.group(1) if mpesa_code_match else (
+            "COOP-" + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+        )
+        if "mpesac2b" in low or "transfer to m-pesa 254705984412" in low:
+            kind, target_prov = "transfer", "mpesa"
+        elif any(w in low for w in _FEE_WORDS):
+            kind, target_prov = "fee", None
+        else:
+            kind, target_prov = ("income" if inflow else "expense"), None
+
+        rows.append(
+            StatementRow(
+                reference=ref,
+                occurred_at=occ + timedelta(seconds=idx % 60),
+                title=narr[:180],
+                kind=kind,
+                amount_minor=amt,
+                balance_minor=bal,
+                note=narr[:450],
+                target_provider=target_prov,
+                inflow=inflow,
+            )
+        )
+    return rows
+
+
+_ADAPTERS = {
+    "mpesa": _parse_mpesa,
+    "etica": _parse_etica,
+    "coop": _parse_coop,
+}
+
+
+def parse_statement_rows(provider_key: str, raw_text: str) -> list[StatementRow]:
+    parser = _ADAPTERS.get(provider_key)
+    if parser is None:
+        raise StatementParseError(f"Unsupported provider '{provider_key}'. Submit a provider request to add it.")
+    rows = parser(raw_text)
+    # Sort oldest -> newest deterministically for multi-year chronological integrity
+    return sorted(rows, key=lambda r: (r.occurred_at, r.reference))
+
+
+def _live_balance_minor(db: Any, user_id: UUID, acct_id: UUID, today) -> int:
+    return int(
+        db.execute(
+            text(
+                "SELECT COALESCE(SUM(e.amount_minor), 0)"
+                " FROM entries e JOIN transactions t ON t.id = e.transaction_id"
+                " WHERE e.user_id = :u AND e.ledger_account_id = :a AND t.occurred_on <= :today"
+            ),
+            {"u": user_id, "a": acct_id, "today": today},
+        ).scalar_one()
+    )
+
+
+def _reanchor_opening_balance(db: Any, user_id: UUID, acct_id: UUID, target_live_minor: int, earliest_at: datetime, today) -> None:
+    """Keep today's live balance fixed by absorbing historical net delta into the opening anchor."""
+    non_opening_sum = int(
+        db.execute(
+            text(
+                "SELECT COALESCE(SUM(e.amount_minor), 0)"
+                " FROM entries e JOIN transactions t ON t.id = e.transaction_id"
+                " WHERE e.user_id = :u AND e.ledger_account_id = :a"
+                "   AND t.occurred_on <= :today AND t.kind <> 'opening'"
+            ),
+            {"u": user_id, "a": acct_id, "today": today},
+        ).scalar_one()
+    )
+    desired_opening = target_live_minor - non_opening_sum
+    opening_tx = db.execute(
+        text(
+            "SELECT t.id, t.occurred_at FROM transactions t"
+            " JOIN entries e ON e.transaction_id = t.id"
+            " WHERE t.user_id = :u AND e.ledger_account_id = :a AND t.kind = 'opening'"
+            " ORDER BY t.occurred_at ASC LIMIT 1"
+        ),
+        {"u": user_id, "a": acct_id},
+    ).one_or_none()
+
+    anchor_at = earliest_at - timedelta(days=1)
+    if opening_tx is None:
+        if desired_opening == 0:
+            return
+        equity_id = chart.get_or_create_account(db, user_id, "Opening Balances", "equity")
+        tx_id = db.execute(
+            text(
+                "INSERT INTO transactions (user_id, occurred_at, kind, title, source, source_provider)"
+                " VALUES (:u, :at, 'opening', 'Opening balance', 'system', 'anchor') RETURNING id"
+            ),
+            {"u": user_id, "at": anchor_at},
+        ).scalar_one()
+        db.execute(
+            text(
+                "INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor)"
+                " VALUES (:u, :t, :a, :m), (:u, :t, :eq, :neg)"
+            ),
+            {"u": user_id, "t": tx_id, "a": acct_id, "m": desired_opening, "eq": equity_id, "neg": -desired_opening},
+        )
+        return
+
+    equity_id = chart.get_or_create_account(db, user_id, "Opening Balances", "equity")
+    if opening_tx.occurred_at > anchor_at:
+        db.execute(
+            text("UPDATE transactions SET occurred_at = :at WHERE id = :tid"),
+            {"at": anchor_at, "tid": opening_tx.id},
+        )
+    db.execute(
+        text("UPDATE entries SET amount_minor = :m WHERE transaction_id = :tid AND ledger_account_id = :a"),
+        {"m": desired_opening, "tid": opening_tx.id, "a": acct_id},
+    )
+    db.execute(
+        text("UPDATE entries SET amount_minor = :neg WHERE transaction_id = :tid AND ledger_account_id = :eq"),
+        {"neg": -desired_opening, "tid": opening_tx.id, "eq": equity_id},
+    )
+
+
+def import_pdf_statement(
+    db: Any,
+    user_id: UUID,
+    pdf_bytes: bytes,
+    *,
+    provider_key: str,
+    password: str | None = None,
+    account_id: UUID | None = None,
+) -> ImportSummary:
+    if provider_key not in _PROVIDER_META:
+        raise StatementParseError(f"Unsupported provider '{provider_key}'. Submit a request to add this institution.")
+
+    parsed_rows = parse_statement_rows(provider_key, extract_pdf_text(pdf_bytes, password))
     if not parsed_rows:
         raise StatementParseError("No recognizable statement rows found in PDF.")
 
+    today = today_nairobi()
     if account_id is not None:
-        acct = db.execute(text("SELECT id, name, archived_at FROM ledger_accounts WHERE id = :a AND user_id = :u"), {"a": account_id, "u": user_id}).one_or_none()
+        acct = db.execute(
+            text("SELECT id, name, archived_at FROM ledger_accounts WHERE id = :a AND user_id = :u"),
+            {"a": account_id, "u": user_id},
+        ).one_or_none()
         if not acct or acct.archived_at is not None:
             raise StatementParseError("Target account not found or archived.")
         acct_id, acct_name = acct.id, acct.name
     else:
-        acct_id = chart.provider_account(db, user_id, "mpesa") if provider == "mpesa" else chart.get_or_create_account(db, user_id, "Bank", "asset", subtype="bank")
-        acct_name = chart.provider_name("mpesa") if provider == "mpesa" else "Bank"
+        acct_id = chart.provider_account(db, user_id, provider_key)
+        acct_name = chart.provider_name(provider_key)
+
+    has_existing_history = bool(
+        db.execute(
+            text("SELECT 1 FROM entries WHERE user_id = :u AND ledger_account_id = :a LIMIT 1"),
+            {"u": user_id, "a": acct_id},
+        ).scalar_one_or_none()
+    )
+    live_before = _live_balance_minor(db, user_id, acct_id, today)
 
     exp_uncat = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED, "expense")
     inc_uncat = chart.get_or_create_account(db, user_id, chart.UNCATEGORISED_INCOME, "income")
+    interest_acct = chart.get_or_create_account(db, user_id, chart.INTEREST, "income")
     fees_acct = chart.get_or_create_account(db, user_id, chart.FEES, "expense")
     air_acct = chart.get_or_create_account(db, user_id, chart.AIRTIME, "expense")
-    z_id = chart.provider_account(db, user_id, "ziidi") if provider == "mpesa" else None
 
-    imported = dupes = failed = 0
-    pending_entries: list[dict[str, Any]] = []
+    imported = overwritten = dupes = failed = 0
 
     for r in parsed_rows:
         if r.amount_minor <= 0:
             failed += 1
             continue
 
-        safe_title = (r.title or r.note or "M-Pesa Transaction").strip()[:180] or "M-Pesa Transaction"
+        safe_title = (r.title or r.note or f"{acct_name} Transaction").strip()[:180]
 
-        if r.kind == "transfer" and (r.counterparty or "").lower() == "ziidi" and z_id is not None:
-            to_ziidi = "to ziidi" in (r.note or safe_title).lower() or "invest" in (r.note or safe_title).lower()
-            entries, tx_kind = ([(acct_id, -r.amount_minor), (z_id, r.amount_minor)] if to_ziidi else [(z_id, -r.amount_minor), (acct_id, r.amount_minor)]), "transfer"
+        if r.kind == "transfer" and r.target_provider:
+            peer_id = chart.provider_account(db, user_id, r.target_provider)
+            entries = [(peer_id, -r.amount_minor), (acct_id, r.amount_minor)] if r.inflow else [(acct_id, -r.amount_minor), (peer_id, r.amount_minor)]
+            tx_kind = "transfer"
         elif r.kind == "fee":
             entries, tx_kind = [(acct_id, -r.amount_minor), (fees_acct, r.amount_minor)], "expense"
+        elif r.kind == "interest":
+            entries, tx_kind = [(acct_id, r.amount_minor), (interest_acct, -r.amount_minor)], "income"
         elif r.kind == "income":
             entries, tx_kind = [(acct_id, r.amount_minor), (inc_uncat, -r.amount_minor)], "income"
         else:
-            entries, tx_kind = [(acct_id, -r.amount_minor), (air_acct if safe_title == "Airtime" else exp_uncat, r.amount_minor)], "expense"
+            exp_target = (
+                air_acct
+                if safe_title == "Airtime"
+                else categorizer.resolve_expense_category(
+                    db, user_id, tx_kind="statement.expense", counterparty=r.counterparty or safe_title, counterparty_ref=None
+                )
+            )
+            entries, tx_kind = [(acct_id, -r.amount_minor), (exp_target or exp_uncat, r.amount_minor)], "expense"
 
-        tx_id = db.execute(
-            text("INSERT INTO transactions (user_id, occurred_at, kind, title, note, source, external_ref, counterparty_name)"
-                 " VALUES (:u, :at, :k, :t, :n, 'import', :ref, :cn)"
-                 " ON CONFLICT (user_id, external_ref) WHERE external_ref IS NOT NULL DO NOTHING RETURNING id"),
-            {"u": user_id, "at": r.occurred_at, "k": tx_kind, "t": safe_title, "n": r.note, "ref": r.reference, "cn": r.counterparty},
-        ).scalar_one_or_none()
-        if tx_id is None:
-            dupes += 1
+        existing = db.execute(
+            text(
+                "SELECT id, source_provider FROM transactions"
+                " WHERE user_id = :u AND external_ref = :ref"
+            ),
+            {"u": user_id, "ref": r.reference},
+        ).one_or_none()
+
+        if existing is not None:
+            if existing.source_provider in (None, provider_key):
+                db.execute(
+                    text(
+                        "UPDATE transactions"
+                        " SET occurred_at = :at, kind = :k, title = :t, note = :n,"
+                        "     source = 'import', source_provider = :sp, counterparty_name = :cn"
+                        " WHERE id = :tid"
+                    ),
+                    {
+                        "at": r.occurred_at,
+                        "k": tx_kind,
+                        "t": safe_title,
+                        "n": r.note,
+                        "sp": provider_key,
+                        "cn": r.counterparty,
+                        "tid": existing.id,
+                    },
+                )
+                db.execute(text("DELETE FROM entries WHERE transaction_id = :tid"), {"tid": existing.id})
+                db.execute(
+                    text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
+                    [{"u": user_id, "t": existing.id, "a": a, "m": amt} for a, amt in entries],
+                )
+                overwritten += 1
+            else:
+                dupes += 1
             continue
 
-        for a, amt in entries:
-            pending_entries.append({"u": user_id, "t": tx_id, "a": a, "m": amt})
-        imported += 1
-
-        if len(pending_entries) >= BATCH_SIZE * 2:
-            db.execute(
-                text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
-                pending_entries,
-            )
-            pending_entries.clear()
-
-    if pending_entries:
+        tx_id = db.execute(
+            text(
+                "INSERT INTO transactions"
+                " (user_id, occurred_at, kind, title, note, source, source_provider, external_ref, counterparty_name)"
+                " VALUES (:u, :at, :k, :t, :n, 'import', :sp, :ref, :cn) RETURNING id"
+            ),
+            {
+                "u": user_id,
+                "at": r.occurred_at,
+                "k": tx_kind,
+                "t": safe_title,
+                "n": r.note,
+                "sp": provider_key,
+                "ref": r.reference,
+                "cn": r.counterparty,
+            },
+        ).scalar_one()
         db.execute(
             text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
-            pending_entries,
+            [{"u": user_id, "t": tx_id, "a": a, "m": amt} for a, amt in entries],
         )
+        imported += 1
 
-    latest_bal = next((r.balance_minor for r in parsed_rows if r.balance_minor is not None), None)
-    return ImportSummary(provider, str(acct_id), acct_name, len(parsed_rows), imported, dupes, failed, latest_bal)
+    latest_bal = next((r.balance_minor for r in reversed(parsed_rows) if r.balance_minor is not None), None)
+    earliest_at = parsed_rows[0].occurred_at
+
+    # Preserve today's live balance if the user already has live SMS/manual balance history;
+    # otherwise anchor to the statement's closing balance so the new account reflects reality.
+    target_balance = live_before if has_existing_history else (latest_bal if latest_bal is not None else live_before)
+    _reanchor_opening_balance(db, user_id, acct_id, target_balance, earliest_at, today)
+
+    return ImportSummary(
+        provider=provider_key,
+        account_id=str(acct_id),
+        account_name=acct_name,
+        parsed_rows=len(parsed_rows),
+        imported=imported,
+        overwritten=overwritten,
+        duplicates_skipped=dupes,
+        failed_rows=failed,
+        latest_balance_minor=latest_bal,
+    )
+
+
+def create_provider_request(
+    db: Any,
+    user_id: UUID,
+    *,
+    category: str,
+    institution_name: str,
+    notes: str | None = None,
+    pdf_bytes: bytes | None = None,
+) -> str:
+    clean_cat = category.strip().lower()
+    if clean_cat not in ("mobile_money", "mmf", "bank"):
+        raise StatementParseError("Category must be mobile_money, mmf, or bank.")
+    clean_name = " ".join(institution_name.split()).strip()[:120]
+    if not clean_name:
+        raise StatementParseError("Institution name is required.")
+
+    saved_path: str | None = None
+    if pdf_bytes:
+        if len(pdf_bytes) > MAX_BYTES or not pdf_bytes.lstrip().startswith(b"%PDF"):
+            raise StatementParseError("Sample attachment must be a valid PDF under 10 MB.")
+        REQUESTS_DIR.mkdir(parents=True, exist_ok=True)
+        dest = REQUESTS_DIR / f"{uuid4()}.pdf"
+        dest.write_bytes(pdf_bytes)
+        saved_path = str(dest)
+
+    req_id = db.execute(
+        text(
+            "INSERT INTO provider_requests (user_id, category, institution_name, notes, sample_pdf_path)"
+            " VALUES (:u, :c, :n, :notes, :path) RETURNING id"
+        ),
+        {
+            "u": user_id,
+            "c": clean_cat,
+            "n": clean_name,
+            "notes": (notes or "").strip()[:500] or None,
+            "path": saved_path,
+        },
+    ).scalar_one()
+    return str(req_id)
+
+
+def purge_provider_request(db: Any, request_id: UUID) -> bool:
+    row = db.execute(
+        text("SELECT id, sample_pdf_path FROM provider_requests WHERE id = :id"),
+        {"id": request_id},
+    ).one_or_none()
+    if row is None:
+        return False
+    if row.sample_pdf_path:
+        try:
+            Path(row.sample_pdf_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    db.execute(
+        text(
+            "UPDATE provider_requests"
+            " SET sample_pdf_path = NULL, status = 'purged', purged_at = :now"
+            " WHERE id = :id"
+        ),
+        {"now": datetime.now(timezone.utc), "id": request_id},
+    )
+    return True

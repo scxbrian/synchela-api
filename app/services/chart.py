@@ -24,15 +24,16 @@ PROVIDER_ACCOUNTS: dict[str, tuple[str, str]] = {
     "madison": ("Madison MMF", "mmf"),
     "jubilee": ("Jubilee MMF", "mmf"),
     "mali": ("Mali", "mmf"),
-    "jubilee": ("Jubilee MMF", "mmf"),
-    "mali": ("Mali", "mmf"),
     "cytonn": ("Cytonn MMF", "mmf"),
 }
 
-# Substring keywords (lowercase) -> provider key in PROVIDER_ACCOUNTS
 MMF_ALIASES: tuple[tuple[str, str], ...] = (
     ("ziidi", "ziidi"),
+    ("4145555", "ziidi"),
     ("etica", "etica"),
+    ("4096483", "etica"),
+    ("cytonn", "cytonn"),
+    ("775093", "cytonn"),
     ("cic unit", "cic"),
     ("cic money", "cic"),
     ("cic mmf", "cic"),
@@ -46,15 +47,14 @@ MMF_ALIASES: tuple[tuple[str, str], ...] = (
     ("madison", "madison"),
     ("jubilee", "jubilee"),
     ("mali", "mali"),
-    ("jubilee", "jubilee"),
-    ("mali", "mali"),
-    ("cytonn", "cytonn"),
 )
 
 UNCATEGORISED = "Uncategorised"
 UNCATEGORISED_INCOME = "Uncategorised Income"
 FEES = "Fees"
 AIRTIME = "Airtime & Data"
+INTEREST = "Interest & Dividends"
+
 
 STANDARD_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("Food & Dining", "expense"),
