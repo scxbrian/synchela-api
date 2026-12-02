@@ -532,7 +532,7 @@ def _reanchor_opening_balance(
     tx_id = db.execute(
         text(
             "INSERT INTO transactions (user_id, occurred_at, kind, title, source, source_provider)"
-            " VALUES (:u, :at, 'opening', 'Opening balance', 'system', 'anchor') RETURNING id"
+            " VALUES (:u, :at, 'opening', 'Opening balance', 'import', 'anchor') RETURNING id"
         ),
         {"u": user_id, "at": anchor_at},
     ).scalar_one()
