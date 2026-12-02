@@ -24,6 +24,18 @@ class Settings(BaseSettings):
     # None = decide from app_env. Set false only to test over plain http.
     cookie_secure: bool | None = None
 
+    # OAuth & session signing settings (all optional until OAuth is enabled in .env)
+    session_secret: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+    apple_client_id: str = ""
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    apple_private_key: str = ""
+    apple_redirect_uri: str = ""
+    frontend_url: str = ""
+
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"

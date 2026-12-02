@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.services import chart
 from app.services.ledger_view import list_transactions
 from app.services.periods import Period, periods_for
 
@@ -15,7 +16,7 @@ SAVINGS_SUBTYPES = {"mmf", "savings"}
 
 
 def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
-    """Income, expenses, and net savings movement in a period (excluding opening balance anchors)."""
+    """Income, expenses, net savings movement, and fees in a period (excluding opening balance anchors)."""
     rows = db.execute(
         text(
             "SELECT a.kind, sum(e.amount_minor) FROM entries e"
@@ -57,8 +58,25 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
         {"u": user_id, "start": period.start, "end": period.end},
     ).scalar_one()
 
+    fees_total = db.execute(
+        text(
+            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
+            " JOIN transactions t ON t.id = e.transaction_id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " WHERE e.user_id = :u AND a.kind = 'expense'"
+            "   AND a.name = :fees_name"
+            "   AND t.occurred_on BETWEEN :start AND :end"
+        ),
+        {"u": user_id, "fees_name": chart.FEES, "start": period.start, "end": period.end},
+    ).scalar_one()
+
     saved = int(mmf_net or 0) + int(explicit_savings_net or 0)
-    return {"income_minor": income, "expenses_minor": expenses, "saved_minor": saved}
+    return {
+        "income_minor": income,
+        "expenses_minor": expenses,
+        "saved_minor": saved,
+        "fees_minor": int(fees_total or 0),
+    }
 
 
 def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int]:

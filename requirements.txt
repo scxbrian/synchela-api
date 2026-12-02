@@ -8,3 +8,4 @@ argon2-cffi==25.1.0
 tzdata>=2025.2
 pypdf>=5.1.0
 python-multipart>=0.0.20
+cryptography>=43.0
