@@ -9,12 +9,14 @@ There is no public sign-up. Accounts are made here, by whoever runs the server.
 import argparse
 import getpass
 import sys
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import get_sessionmaker
 from app.services import auth
+from app.services.statement_parser import purge_provider_request
 
 
 def _password_twice() -> str:
@@ -50,6 +52,18 @@ def run(args: argparse.Namespace) -> None:
         elif args.command == "list-users":
             for email, name, active in db.execute(text("SELECT email, display_name, is_active FROM users ORDER BY email")):
                 print(f"{email}\t{name}\t{'active' if active else 'DISABLED'}")
+        elif args.command == "list-provider-requests":
+            rows = db.execute(
+                text(
+                    "SELECT id, category, institution_name, status, sample_pdf_path, created_at"
+                    " FROM provider_requests ORDER BY created_at DESC"
+                )
+            )
+            for rid, cat, inst, st, path, created in rows:
+                print(f"{rid}\t{cat}\t{inst}\t{st}\t{path or '-'}\t{created:%Y-%m-%d}")
+        elif args.command == "purge-provider-request":
+            ok = purge_provider_request(db, UUID(args.id))
+            print("Purged sample PDF and marked request purged." if ok else "Request ID not found.")
         db.commit()
 
 
@@ -69,6 +83,9 @@ def main(argv: list[str] | None = None) -> None:
     revoke.add_argument("--email", required=True)
     revoke.add_argument("--name", required=True)
     sub.add_parser("list-users", help="show every account")
+    sub.add_parser("list-provider-requests", help="list requested banks/MMFs and quarantined sample PDFs")
+    purge_req = sub.add_parser("purge-provider-request", help="delete quarantined PDF after adding support")
+    purge_req.add_argument("--id", required=True, help="provider_requests UUID")
 
     try:
         run(parser.parse_args(argv))
