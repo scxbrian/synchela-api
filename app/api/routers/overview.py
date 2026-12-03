@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
@@ -14,6 +14,7 @@ from app.services.periods import (
     DATE_PATTERN,
     GRANULARITY_PATTERN,
     MONTH_PATTERN,
+    Period,
     parse_iso_date,
     parse_month,
     whole_month,
@@ -25,6 +26,23 @@ router = APIRouter(tags=["read"])
 def _month(month: str | None) -> tuple[str, date]:
     today = today_nairobi()
     return month or today.strftime("%Y-%m"), today
+
+
+def _resolve_ledger_period(
+    granularity: str,
+    anchor: date,
+    month: str | None,
+) -> Period:
+    if granularity == "day":
+        return Period(anchor, anchor)
+    if granularity == "week":
+        week_start = anchor - timedelta(days=anchor.weekday())
+        return Period(week_start, week_start + timedelta(days=6))
+    if granularity == "year":
+        return Period(date(anchor.year, 1, 1), date(anchor.year, 12, 31))
+    if month:
+        return whole_month(*parse_month(month))
+    return whole_month(anchor.year, anchor.month)
 
 
 @router.get("/overview")
@@ -48,6 +66,8 @@ def overview(
 
 @router.get("/transactions")
 def transactions(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
     month: str | None = Query(None, pattern=MONTH_PATTERN),
     all_time: bool = Query(False),
     kind: str | None = Query(None, pattern="^(income|expense|transfer|opening|adjustment)$"),
@@ -59,9 +79,23 @@ def transactions(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    month, _ = _month(month)
-    period = whole_month(*parse_month(month))
-    effective_all_time = all_time or bool((q and q.strip()) or (category and category.strip()))
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
+
+    resolved_month = month or anchor.strftime("%Y-%m")
+    effective_all_time = (
+        all_time
+        or granularity == "all"
+        or bool((q and q.strip()) or (category and category.strip()))
+    )
+    period = None if effective_all_time else _resolve_ledger_period(granularity, anchor, month if granularity == "month" else None)
+
     rows, total = ledger_view.list_transactions(
         db,
         user.id,
@@ -89,9 +123,10 @@ def transactions(
         else None
     )
     return {
-        "month": month,
+        "granularity": "all" if effective_all_time else granularity,
+        "month": resolved_month,
         "all_time": effective_all_time,
-        "period": None if effective_all_time else period.as_json(),
+        "period": None if effective_all_time or period is None else period.as_json(),
         "total": total,
         "summary": summary,
         "transactions": rows,
