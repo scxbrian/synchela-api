@@ -49,6 +49,7 @@ def overview(
 @router.get("/transactions")
 def transactions(
     month: str | None = Query(None, pattern=MONTH_PATTERN),
+    all_time: bool = Query(False),
     kind: str | None = Query(None, pattern="^(income|expense|transfer|opening|adjustment)$"),
     account: UUID | None = None,
     category: str | None = Query(None, max_length=100),
@@ -59,12 +60,42 @@ def transactions(
     db: Session = Depends(get_db),
 ) -> dict:
     month, _ = _month(month)
-    # The whole month, including days after today: something dated tomorrow must still be visible.
     period = whole_month(*parse_month(month))
+    effective_all_time = all_time or bool((q and q.strip()) or (category and category.strip()))
     rows, total = ledger_view.list_transactions(
-        db, user.id, period, kind=kind, account=account, category=category, q=q or None, limit=limit, offset=offset
+        db,
+        user.id,
+        period,
+        kind=kind,
+        account=account,
+        category=category,
+        q=q or None,
+        all_time=effective_all_time,
+        limit=limit,
+        offset=offset,
     )
-    return {"month": month, "period": period.as_json(), "total": total, "transactions": rows}
+    summary = (
+        ledger_view.summarize_transactions(
+            db,
+            user.id,
+            period,
+            kind=kind,
+            account=account,
+            category=category,
+            q=q or None,
+            all_time=effective_all_time,
+        )
+        if effective_all_time
+        else None
+    )
+    return {
+        "month": month,
+        "all_time": effective_all_time,
+        "period": None if effective_all_time else period.as_json(),
+        "total": total,
+        "summary": summary,
+        "transactions": rows,
+    }
 
 
 @router.get("/reconcile")

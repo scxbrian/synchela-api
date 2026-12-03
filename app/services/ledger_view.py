@@ -79,9 +79,22 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _filters(user_id, period, kind, account, category, q) -> tuple[str, dict]:
-    where = ["t.user_id = :u", "t.occurred_on BETWEEN :start AND :end"]
-    params: dict[str, Any] = {"u": user_id, "start": period.start, "end": period.end}
+def _filters(
+    user_id: UUID,
+    period: Period | None,
+    kind: str | None,
+    account: UUID | None,
+    category: str | None,
+    q: str | None,
+    *,
+    all_time: bool = False,
+) -> tuple[str, dict]:
+    where = ["t.user_id = :u", "t.kind <> 'opening'"]
+    params: dict[str, Any] = {"u": user_id}
+    if not all_time and period is not None:
+        where.append("t.occurred_on BETWEEN :start AND :end")
+        params["start"] = period.start
+        params["end"] = period.end
     if kind:
         where.append("t.kind = :kind")
         params["kind"] = kind
@@ -95,18 +108,84 @@ def _filters(user_id, period, kind, account, category, q) -> tuple[str, dict]:
         )
         params["category"] = category
     if q:
-        where.append("(t.title ILIKE :q ESCAPE '\\' OR t.note ILIKE :q ESCAPE '\\')")
+        where.append(
+            "(t.title ILIKE :q ESCAPE '\\'"
+            " OR t.note ILIKE :q ESCAPE '\\'"
+            " OR COALESCE(t.counterparty_name, '') ILIKE :q ESCAPE '\\'"
+            " OR EXISTS ("
+            "   SELECT 1 FROM entries e JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            "   WHERE e.transaction_id = t.id AND a.kind IN ('expense', 'income')"
+            "     AND a.name ILIKE :q ESCAPE '\\'"
+            " ))"
+        )
         params["q"] = f"%{_escape_like(q)}%"
     return " AND ".join(where), params
 
 
+def summarize_transactions(
+    db: Any,
+    user_id: UUID,
+    period: Period | None,
+    *,
+    kind: str | None = None,
+    account: UUID | None = None,
+    category: str | None = None,
+    q: str | None = None,
+    all_time: bool = False,
+) -> dict[str, Any]:
+    """Lifetime or scoped totals for a search query / category filter."""
+    where, params = _filters(user_id, period, kind, account, category, q, all_time=all_time)
+
+    head_stats = db.execute(
+        text(
+            f"SELECT COUNT(*) AS tx_count, MIN(t.occurred_on) AS first_seen, MAX(t.occurred_on) AS last_seen"
+            f" FROM transactions t WHERE {where}"
+        ),
+        params,
+    ).one()
+
+    flow_stats = db.execute(
+        text(
+            "SELECT"
+            "  COALESCE(SUM(e.amount_minor) FILTER (WHERE a.kind = 'expense'), 0) AS spent_minor,"
+            "  COALESCE(-SUM(e.amount_minor) FILTER (WHERE a.kind = 'income'), 0) AS received_minor,"
+            "  COALESCE(SUM(e.amount_minor) FILTER (WHERE a.kind = 'expense' AND a.name = :fees_name), 0) AS fees_minor,"
+            "  COALESCE(SUM(e.amount_minor) FILTER (WHERE t.kind = 'transfer' AND a.kind IN ('asset', 'liability') AND e.amount_minor > 0), 0) AS transfer_minor"
+            " FROM transactions t"
+            " JOIN entries e ON e.transaction_id = t.id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            f" WHERE {where}"
+        ),
+        {**params, "fees_name": chart.FEES},
+    ).one()
+
+    return {
+        "tx_count": int(head_stats.tx_count or 0),
+        "spent_minor": int(flow_stats.spent_minor or 0),
+        "received_minor": int(flow_stats.received_minor or 0),
+        "fees_minor": int(flow_stats.fees_minor or 0),
+        "transfer_minor": int(flow_stats.transfer_minor or 0),
+        "first_seen": head_stats.first_seen.isoformat() if head_stats.first_seen else None,
+        "last_seen": head_stats.last_seen.isoformat() if head_stats.last_seen else None,
+    }
+
+
 def list_transactions(
-    db: Any, user_id: UUID, period: Period, *, kind: str | None = None, account: UUID | None = None,
-    category: str | None = None, q: str | None = None, limit: int = 100, offset: int = 0,
+    db: Any,
+    user_id: UUID,
+    period: Period | None,
+    *,
+    kind: str | None = None,
+    account: UUID | None = None,
+    category: str | None = None,
+    q: str | None = None,
+    all_time: bool = False,
+    limit: int = 100,
+    offset: int = 0,
 ) -> tuple[list[dict], int]:
     """(rows, total matching). Newest first. Only fixed SQL fragments are ever concatenated;
     every value the caller supplies travels as a bound parameter."""
-    where, params = _filters(user_id, period, kind, account, category, q)
+    where, params = _filters(user_id, period, kind, account, category, q, all_time=all_time)
 
     total = db.execute(text(f"SELECT count(*) FROM transactions t WHERE {where}"), params).scalar_one()
     heads = db.execute(
