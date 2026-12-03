@@ -132,6 +132,34 @@ def transactions(
         "transactions": rows,
     }
 
+@router.get("/insights")
+def insights(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
+
+    ov = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
+    is_all = granularity == "all"
+    period = None if is_all else Period(
+        parse_iso_date(ov["period"]["from"]),
+        parse_iso_date(ov["period"]["to"]),
+    )
+    breakdown = ledger_view.get_insights_breakdown(db, user.id, period, all_time=is_all)
+    return {
+        "overview": ov,
+        **breakdown,
+    }
 
 @router.get("/reconcile")
 def reconciliation_status(

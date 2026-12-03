@@ -287,3 +287,121 @@ def get_transaction_detail(db: Any, user_id: UUID, transaction_id: UUID) -> dict
         "balance_after_minor": balance_after_minor,
         **desc,
     }
+
+def get_insights_breakdown(
+    db: Any,
+    user_id: UUID,
+    period: Period | None,
+    *,
+    all_time: bool = False,
+) -> dict[str, Any]:
+    """Server-side breakdown of spending by category, wallet, M-Pesa channel, and counterparty."""
+    where = ["t.user_id = :u", "t.kind <> 'opening'"]
+    params: dict[str, Any] = {"u": user_id, "fees_name": chart.FEES}
+    if not all_time and period is not None:
+        where.append("t.occurred_on BETWEEN :start AND :end")
+        params["start"] = period.start
+        params["end"] = period.end
+    where_sql = " AND ".join(where)
+
+    # 1. Category breakdown (expenses excluding Fees)
+    cat_rows = db.execute(
+        text(
+            "SELECT a.name AS name, COALESCE(SUM(e.amount_minor), 0) AS minor, COUNT(DISTINCT t.id) AS tx_count"
+            " FROM transactions t"
+            " JOIN entries e ON e.transaction_id = t.id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            f" WHERE {where_sql} AND t.kind = 'expense' AND a.kind = 'expense' AND a.name <> :fees_name"
+            " GROUP BY a.name ORDER BY minor DESC"
+        ),
+        params,
+    ).all()
+
+    # 2. Wallet outflow breakdown (all expense outflows including fees)
+    wallet_rows = db.execute(
+        text(
+            "SELECT a.name AS name, COALESCE(SUM(-e.amount_minor), 0) AS minor, COUNT(DISTINCT t.id) AS tx_count"
+            " FROM transactions t"
+            " JOIN entries e ON e.transaction_id = t.id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            f" WHERE {where_sql} AND t.kind = 'expense' AND a.kind IN ('asset', 'liability') AND e.amount_minor < 0"
+            " GROUP BY a.name ORDER BY minor DESC"
+        ),
+        params,
+    ).all()
+
+    # 3. Payment channel classification (M-Pesa Send Money, PayBill, Till, Pochi, Withdraw, Airtime, Bank/Other)
+    channel_rows = db.execute(
+        text(
+            """
+            WITH exp_tx AS (
+              SELECT t.id, t.title, t.note, t.source_provider, t.counterparty_name, t.counterparty_ref,
+                     COALESCE(SUM(e.amount_minor), 0) AS minor
+              FROM transactions t
+              JOIN entries e ON e.transaction_id = t.id
+              JOIN ledger_accounts a ON a.id = e.ledger_account_id
+              WHERE """ + where_sql + """ AND t.kind = 'expense' AND a.kind = 'expense'
+              GROUP BY t.id, t.title, t.note, t.source_provider, t.counterparty_name, t.counterparty_ref
+            )
+            SELECT
+              CASE
+                WHEN title ILIKE 'Pochi La Biashara%' OR COALESCE(note, '') ILIKE '%Pochi La Biashara%'
+                  THEN 'Pochi La Biashara'
+                WHEN COALESCE(note, '') ILIKE 'Account:%' OR COALESCE(note, '') ILIKE '%paid to%for account%'
+                  THEN 'M-Pesa PayBill'
+                WHEN COALESCE(note, '') ILIKE 'Till %' OR COALESCE(note, '') ILIKE '%Buy Goods%'
+                  THEN 'Buy Goods (Till)'
+                WHEN title ILIKE 'Withdraw%' OR COALESCE(note, '') ILIKE '%Withdraw%' OR COALESCE(note, '') ILIKE '%Agent%'
+                  THEN 'Agent Withdrawal'
+                WHEN title ILIKE '%Airtime%' OR title ILIKE '%Bundles%' OR COALESCE(note, '') ILIKE '%airtime%'
+                  THEN 'Airtime & Bundles'
+                WHEN title ILIKE 'Sent to %' OR COALESCE(note, '') ILIKE '%sent to%'
+                  THEN 'M-Pesa Send Money'
+                WHEN COALESCE(source_provider, '') <> '' AND lower(source_provider) <> 'mpesa'
+                  THEN initcap(source_provider)
+                ELSE 'Other / Card'
+              END AS channel,
+              COALESCE(SUM(minor), 0) AS minor,
+              COUNT(*) AS tx_count
+            FROM exp_tx
+            GROUP BY channel
+            ORDER BY minor DESC
+            """
+        ),
+        params,
+    ).all()
+
+    # 4. Top counterparties (normalized name)
+    cp_rows = db.execute(
+        text(
+            """
+            WITH exp_tx AS (
+              SELECT t.id,
+                     TRIM(COALESCE(
+                       NULLIF(t.counterparty_name, ''),
+                       REGEXP_REPLACE(t.title, '^(Sent to|Received from|Pochi La Biashara ·)\\s+', '', 'i')
+                     )) AS cp_name,
+                     COALESCE(SUM(e.amount_minor), 0) AS minor
+              FROM transactions t
+              JOIN entries e ON e.transaction_id = t.id
+              JOIN ledger_accounts a ON a.id = e.ledger_account_id
+              WHERE """ + where_sql + """ AND t.kind = 'expense' AND a.kind = 'expense'
+              GROUP BY t.id, cp_name
+            )
+            SELECT cp_name AS name, COALESCE(SUM(minor), 0) AS minor, COUNT(*) AS tx_count
+            FROM exp_tx
+            WHERE cp_name <> ''
+            GROUP BY cp_name
+            ORDER BY minor DESC
+            LIMIT 8
+            """
+        ),
+        params,
+    ).all()
+
+    return {
+        "categories": [{"name": r.name, "minor": int(r.minor), "count": int(r.tx_count)} for r in cat_rows],
+        "wallets": [{"name": r.name, "minor": int(r.minor), "count": int(r.tx_count)} for r in wallet_rows],
+        "channels": [{"name": r.channel, "minor": int(r.minor), "count": int(r.tx_count)} for r in channel_rows],
+        "counterparties": [{"name": r.name, "minor": int(r.minor), "count": int(r.tx_count)} for r in cp_rows],
+    }
