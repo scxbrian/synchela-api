@@ -18,6 +18,7 @@ from app.schemas.ledger import (
 )
 from app.services import categorizer, chart, ledger_writes, reconcile
 from app.services.auth import AuthUser
+from app.services import categorizer, chart, ledger_view, ledger_writes, reconcile
 from app.services.ledger_writes import LedgerWriteError, NotFoundError
 
 router = APIRouter(tags=["ledger"])
@@ -55,6 +56,17 @@ def create_transaction(
     db.commit()
     return {"transaction": tx}
 
+
+@router.get("/transactions/{transaction_id}")
+def get_transaction(
+    transaction_id: UUID,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    tx = ledger_view.get_transaction_detail(db, user.id, transaction_id)
+    if tx is None:
+        raise NotFound("Transaction not found.")
+    return {"transaction": tx}
 
 @router.patch("/transactions/{transaction_id}", dependencies=[Depends(require_allowed_origin)])
 def update_transaction(

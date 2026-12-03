@@ -221,3 +221,69 @@ def list_transactions(
         for h in heads
     ]
     return rows, total
+
+def get_transaction_detail(db: Any, user_id: UUID, transaction_id: UUID) -> dict[str, Any] | None:
+    """Full single-transaction record for the dedicated #tx/<id> screen."""
+    head = db.execute(
+        text(
+            "SELECT id, occurred_on, occurred_at, kind, title, note, source,"
+            " source_provider, external_ref, counterparty_name, counterparty_ref"
+            " FROM transactions"
+            " WHERE id = :tid AND user_id = :u"
+        ),
+        {"tid": transaction_id, "u": user_id},
+    ).one_or_none()
+    if head is None:
+        return None
+
+    entries = [
+        Entry(row.id, row.name, row.kind, int(row.amount_minor))
+        for row in db.execute(
+            text(
+                "SELECT a.id, a.name, a.kind, e.amount_minor FROM entries e"
+                " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+                " WHERE e.transaction_id = :tid"
+            ),
+            {"tid": transaction_id},
+        )
+    ]
+    desc = describe(head.kind, entries)
+
+    # Compute running balance of the primary holding account right after this transaction
+    balance_after_minor: int | None = None
+    primary_acct_id = desc.get("account", {}).get("id") if desc.get("account") else None
+    if primary_acct_id:
+        bal = db.execute(
+            text(
+                "SELECT COALESCE(SUM(e.amount_minor), 0)"
+                " FROM entries e"
+                " JOIN transactions t ON t.id = e.transaction_id"
+                " WHERE e.user_id = :u"
+                "   AND e.ledger_account_id = :aid"
+                "   AND (t.occurred_at < :occ_at OR (t.occurred_at = :occ_at AND t.id <= :tid))"
+            ),
+            {
+                "u": user_id,
+                "aid": UUID(primary_acct_id),
+                "occ_at": head.occurred_at,
+                "tid": head.id,
+            },
+        ).scalar_one_or_none()
+        if bal is not None:
+            balance_after_minor = int(bal)
+
+    return {
+        "id": str(head.id),
+        "occurred_on": head.occurred_on.isoformat(),
+        "occurred_at": head.occurred_at.isoformat() if head.occurred_at else None,
+        "kind": head.kind,
+        "title": head.title,
+        "note": head.note,
+        "source": head.source,
+        "source_provider": head.source_provider,
+        "external_ref": head.external_ref,
+        "counterparty_name": head.counterparty_name,
+        "counterparty_ref": head.counterparty_ref,
+        "balance_after_minor": balance_after_minor,
+        **desc,
+    }
