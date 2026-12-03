@@ -191,6 +191,15 @@ def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
         return "Co-op Bank Transfer", "Co-op Bank", "coop"
     if clean.lower().startswith("airtime purchase"):
         return "Airtime", None, None
+    pochi_match = re.match(
+        r"^(?:Small Business Payment|Customer Payment to Small Business)(?:\s+(?:to|-))?\s+(.+)$",
+        clean,
+        re.I,
+    )
+    if pochi_match:
+        target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", pochi_match.group(1), flags=re.I).strip()
+        title = f"Pochi La Biashara · {target}" if target else "Pochi La Biashara"
+        return title[:180], (target[:120] or "Pochi La Biashara"), None
     for pat, prefix in _TITLE_RULES:
         m = re.match(pat, clean, re.I)
         if m:
