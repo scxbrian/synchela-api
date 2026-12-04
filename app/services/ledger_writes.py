@@ -427,7 +427,7 @@ def bulk_recategorise_transactions(
             text(
                 "INSERT INTO category_audit_log"
                 " (user_id, entry_id, old_account_id, new_account_id, changed_by)"
-                " VALUES (:u, :eid, :old_c, :new_c, 'bulk_manual')"
+                " VALUES (:u, :eid, :old_c, :new_c, 'user')"
             ),
             {
                 "u": user_id,
