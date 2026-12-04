@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from threading import Lock
 from uuid import UUID, uuid4
@@ -22,6 +23,7 @@ from app.services.statement_parser import (
 )
 
 router = APIRouter(tags=["ingest"])
+logger = logging.getLogger(__name__)
 
 _IMPORT_JOBS: dict[str, dict] = {}
 _JOBS_LOCK = Lock()
@@ -83,10 +85,11 @@ def _run_statement_job(
                     )
         except Exception as exc:
             db.rollback()
+            logger.exception("Statement import job %s failed", job_id)
             msg = (
                 str(exc)
                 if isinstance(exc, StatementParseError)
-                else "Statement import failed. Check PDF format or password."
+                else f"Import error ({type(exc).__name__}): {str(exc)[:180]}"
             )
             with _JOBS_LOCK:
                 if job_id in _IMPORT_JOBS:

@@ -213,6 +213,9 @@ def import_pdf_statement(
             entries, tx_kind = [(acct_id, -r.amount_minor), (exp_target or exp_uncat, r.amount_minor)], "expense"
 
         existing = existing_by_ref.get(r.reference)
+        if existing is True:
+            dupes += 1
+            continue
 
         if existing is not None:
             if existing.source_provider not in (None, resolved_provider):
@@ -244,6 +247,7 @@ def import_pdf_statement(
                         "tid": existing.id,
                     },
                 )
+                existing_by_ref[r.reference] = True
                 overwritten += 1
                 continue
 
@@ -313,8 +317,9 @@ def import_pdf_statement(
                 pending_entries[i : i + BATCH_SIZE],
             )
 
-    latest_bal = next((r.balance_minor for r in reversed(parsed_rows) if r.balance_minor is not None), None)
-    earliest_at = parsed_rows[0].occurred_at
+    chronological_rows = sorted(parsed_rows, key=lambda row: row.occurred_at)
+    latest_bal = next((r.balance_minor for r in reversed(chronological_rows) if r.balance_minor is not None), None)
+    earliest_at = chronological_rows[0].occurred_at
 
     for aid in touched_accts:
         if aid == acct_id:
