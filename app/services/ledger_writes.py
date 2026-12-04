@@ -374,3 +374,66 @@ def rename_account(db: Any, user_id: UUID, account_id: UUID, *, name: str) -> di
         "subtype": row.subtype,
         "archived": False,
     }
+
+def bulk_recategorise_transactions(
+    db: Any,
+    user_id: UUID,
+    category_id: UUID,
+    transaction_ids: list[UUID],
+) -> int:
+    cat = db.execute(
+        text(
+            "SELECT id, name, kind, archived_at FROM ledger_accounts"
+            " WHERE id = :cid AND user_id = :u AND kind IN ('expense', 'income')"
+        ),
+        {"cid": category_id, "u": user_id},
+    ).one_or_none()
+    if cat is None or cat.archived_at is not None:
+        raise NotFoundError("Category not found.")
+
+    unique_ids = list(dict.fromkeys(transaction_ids))
+    if not unique_ids:
+        return 0
+
+    rows = db.execute(
+        text(
+            "SELECT e.id AS entry_id, e.ledger_account_id AS old_cat_id"
+            " FROM entries e"
+            " JOIN transactions t ON t.id = e.transaction_id"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " WHERE e.user_id = :u"
+            "   AND t.id = ANY(:tids)"
+            "   AND t.kind = :kind"
+            "   AND a.kind = :kind"
+            "   AND e.ledger_account_id <> :new_cat"
+        ),
+        {
+            "u": user_id,
+            "tids": unique_ids,
+            "kind": cat.kind,
+            "new_cat": category_id,
+        },
+    ).all()
+
+    updated = 0
+    for r in rows:
+        db.execute(
+            text("UPDATE entries SET ledger_account_id = :new_cat WHERE id = :eid AND user_id = :u"),
+            {"new_cat": category_id, "eid": r.entry_id, "u": user_id},
+        )
+        db.execute(
+            text(
+                "INSERT INTO category_audit_log"
+                " (user_id, entry_id, old_account_id, new_account_id, changed_by)"
+                " VALUES (:u, :eid, :old_c, :new_c, 'bulk_manual')"
+            ),
+            {
+                "u": user_id,
+                "eid": r.entry_id,
+                "old_c": r.old_cat_id,
+                "new_c": category_id,
+            },
+        )
+        updated += 1
+
+    return updated

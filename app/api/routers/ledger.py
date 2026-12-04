@@ -13,6 +13,7 @@ from app.schemas.ledger import (
     AccountBalanceIn,
     AccountCreateIn,
     AccountUpdateIn,
+    BulkAssignCategoryIn,
     ManualTransactionIn,
     RecategoriseIn,
     TransactionMetaIn,
@@ -205,6 +206,22 @@ def get_category(
         raise NotFound("Category not found.")
     return detail
 
+@router.post("/categories/{category_id}/entries", dependencies=[Depends(require_allowed_origin)])
+def bulk_assign_category_entries(
+    category_id: UUID,
+    body: BulkAssignCategoryIn,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    updated = _run_write(
+        ledger_writes.bulk_recategorise_transactions,
+        db,
+        user.id,
+        category_id,
+        body.transaction_ids,
+    )
+    db.commit()
+    return {"ok": True, "updated": updated}
 
 @router.delete("/accounts/{account_id}", dependencies=[Depends(require_allowed_origin)])
 def archive_account(

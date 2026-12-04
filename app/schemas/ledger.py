@@ -50,3 +50,6 @@ class AccountBalanceIn(BaseModel):
 
 class AccountUpdateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+
+class BulkAssignCategoryIn(BaseModel):
+    transaction_ids: list[UUID] = Field(min_length=1, max_length=200)
