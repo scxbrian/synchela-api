@@ -35,7 +35,7 @@ class RecategoriseIn(BaseModel):
 class TransactionMetaIn(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     note: str | None = Field(default=None, max_length=500)
-
+    exclude_from_totals: bool | None = None
 
 class AccountCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)

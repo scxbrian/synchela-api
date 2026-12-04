@@ -83,6 +83,7 @@ def update_transaction(
         transaction_id,
         title=body.title if "title" in fields else None,
         note=body.note if "note" in fields else None,
+        exclude_from_totals=body.exclude_from_totals if "exclude_from_totals" in fields else None,
     )
     db.commit()
     return {"transaction": tx}

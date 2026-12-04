@@ -16,13 +16,14 @@ SAVINGS_SUBTYPES = {"mmf", "savings"}
 
 
 def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
-    """Income, expenses, net savings movement, and fees in a period (excluding opening balance anchors)."""
+    """Income, expenses, net savings movement, and fees in a period (excluding opening anchors and pass-throughs)."""
     rows = db.execute(
         text(
             "SELECT a.kind, sum(e.amount_minor) FROM entries e"
             " JOIN transactions t ON t.id = e.transaction_id"
             " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
             " WHERE e.user_id = :u AND a.kind IN ('income', 'expense')"
+            "   AND NOT t.exclude_from_totals"
             "   AND t.occurred_on BETWEEN :start AND :end GROUP BY a.kind"
         ),
         {"u": user_id, "start": period.start, "end": period.end},
@@ -31,7 +32,6 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
     income = -totals.get("income", 0)
     expenses = totals.get("expense", 0)
 
-    # Saved tallies net movement on MMF/savings accounts (Ziidi, Etica, savings) and explicit savings txs.
     mmf_net = db.execute(
         text(
             "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
@@ -40,6 +40,7 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
             " WHERE e.user_id = :u AND a.kind = 'asset'"
             "   AND lower(COALESCE(a.subtype, '')) IN ('mmf', 'savings')"
             "   AND t.kind <> 'opening'"
+            "   AND NOT t.exclude_from_totals"
             "   AND t.occurred_on BETWEEN :start AND :end"
         ),
         {"u": user_id, "start": period.start, "end": period.end},
@@ -53,6 +54,7 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
             " WHERE e.user_id = :u AND t.kind = 'savings'"
             "   AND a.kind = 'asset'"
             "   AND lower(COALESCE(a.subtype, '')) NOT IN ('mmf', 'savings')"
+            "   AND NOT t.exclude_from_totals"
             "   AND t.occurred_on BETWEEN :start AND :end"
         ),
         {"u": user_id, "start": period.start, "end": period.end},
@@ -65,6 +67,7 @@ def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
             " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
             " WHERE e.user_id = :u AND a.kind = 'expense'"
             "   AND a.name = :fees_name"
+            "   AND NOT t.exclude_from_totals"
             "   AND t.occurred_on BETWEEN :start AND :end"
         ),
         {"u": user_id, "fees_name": chart.FEES, "start": period.start, "end": period.end},

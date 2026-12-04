@@ -239,28 +239,33 @@ def update_transaction_meta(
     *,
     title: str | None = None,
     note: str | None = None,
-) -> dict[str, Any]:
-    row = db.execute(
-        text("SELECT title, note FROM transactions WHERE id = :t AND user_id = :u"),
-        {"t": transaction_id, "u": user_id},
-    ).one_or_none()
-    if row is None:
-        raise NotFoundError("Transaction not found.")
-
-    new_title = row.title
+    exclude_from_totals: bool | None = None,
+) -> dict:
+    sets: list[str] = []
+    params: dict[str, Any] = {"tid": transaction_id, "u": user_id}
     if title is not None:
-        clean = title.strip()
-        if not clean:
-            raise LedgerWriteError("Title cannot be blank.")
-        new_title = clean
+        sets.append("title = :title")
+        params["title"] = title.strip()
+    if note is not None:
+        sets.append("note = :note")
+        params["note"] = note.strip() or None
+    if exclude_from_totals is not None:
+        sets.append("exclude_from_totals = :excl")
+        params["excl"] = bool(exclude_from_totals)
 
-    new_note = row.note if note is None else (note.strip() or None)
-    db.execute(
-        text("UPDATE transactions SET title = :t, note = :n WHERE id = :id AND user_id = :u"),
-        {"t": new_title, "n": new_note, "id": transaction_id, "u": user_id},
-    )
-    return _load_transaction_dict(db, user_id, transaction_id)
+    if sets:
+        res = db.execute(
+            text(f"UPDATE transactions SET {', '.join(sets)} WHERE id = :tid AND user_id = :u RETURNING id"),
+            params,
+        ).one_or_none()
+        if res is None:
+            raise NotFoundError("Transaction not found.")
 
+    from app.services import ledger_view
+    tx = ledger_view.get_transaction_detail(db, user_id, transaction_id)
+    if tx is None:
+        raise NotFoundError("Transaction not found.")
+    return tx
 
 def create_account(
     db: Any,
