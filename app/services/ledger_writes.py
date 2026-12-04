@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 
 from app.services import chart, ledger_view
@@ -395,18 +395,20 @@ def bulk_recategorise_transactions(
     if not unique_ids:
         return 0
 
+    stmt = text(
+        "SELECT e.id AS entry_id, e.ledger_account_id AS old_cat_id"
+        " FROM entries e"
+        " JOIN transactions t ON t.id = e.transaction_id"
+        " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+        " WHERE e.user_id = :u"
+        "   AND t.id IN :tids"
+        "   AND t.kind = :kind"
+        "   AND a.kind = :kind"
+        "   AND e.ledger_account_id <> :new_cat"
+    ).bindparams(bindparam("tids", expanding=True))
+
     rows = db.execute(
-        text(
-            "SELECT e.id AS entry_id, e.ledger_account_id AS old_cat_id"
-            " FROM entries e"
-            " JOIN transactions t ON t.id = e.transaction_id"
-            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-            " WHERE e.user_id = :u"
-            "   AND t.id = ANY(:tids)"
-            "   AND t.kind = :kind"
-            "   AND a.kind = :kind"
-            "   AND e.ledger_account_id <> :new_cat"
-        ),
+        stmt,
         {
             "u": user_id,
             "tids": unique_ids,
