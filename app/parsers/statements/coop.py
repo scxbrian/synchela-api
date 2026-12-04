@@ -1,4 +1,4 @@
-"""Dedicated Co-operative Bank PDF statement parser."""
+"""Dedicated Co-operative Bank PDF statement parser (internet banking & Yea App)."""
 
 from __future__ import annotations
 
@@ -21,11 +21,13 @@ from app.parsers.statements.base import (
     signed_minor,
 )
 
-_DATE_RE = re.compile(r"^(\d{1,2})[-/\s]?([A-Za-z]{3}|\d{2})[-/\s]{1,2}(\d{2,4})$")
+_DATE_RE = re.compile(r"^(\d{1,2})[-/\s]*([A-Za-z]{3}|\d{2})[-/\s]+(\d{2,4})$")
+_EMBEDDED_DATE_RE = re.compile(r"(?:^|\n)\s*\d{1,2}[-/\s]*(?:[A-Za-z]{3}|\d{2})[-/\s]+\d{2,4}\s*(?:\n|$)")
 
 
 def _parse_coop_date(raw: str) -> datetime | None:
-    m = _DATE_RE.match(raw.strip())
+    cleaned = " ".join(raw.split()).strip()
+    m = _DATE_RE.match(cleaned)
     if not m:
         return None
     d_s, mon_s, y_s = m.groups()
@@ -40,7 +42,7 @@ def _parse_coop_date(raw: str) -> datetime | None:
 
 
 def _extract_account_no(page1_text: str) -> str | None:
-    m = re.search(r"Account\s+(?:No|Number)\s*:?\s*(\d{10,16})\b", page1_text, re.I)
+    m = re.search(r"Account(?:\s+(?:No|Number))?\s*:?\s*(\d{10,16})\b", page1_text, re.I)
     return m.group(1) if m else None
 
 
@@ -51,7 +53,18 @@ def parse_coop_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedState
             raise StatementParseError("No extractable text found in Co-operative Bank PDF.")
         account_id = _extract_account_no(page1_text)
         holder_phones = extract_holder_phones(page1_text)
-        tables = extract_tables_all_pages(pdf, vertical_strategy="lines", horizontal_strategy="lines")
+
+        # Yea App statements use horizontal rules with borderless vertical columns;
+        # classic internet banking statements use full grid lines.
+        tables = extract_tables_all_pages(pdf, vertical_strategy="text", horizontal_strategy="lines")
+        has_tx_header = any(
+            any("narration" in c.lower() or "details" in c.lower() or "description" in c.lower() for c in row)
+            and any("balance" in c.lower() for row in tbl for c in row)
+            for tbl in tables
+            for row in tbl
+        )
+        if not has_tx_header:
+            tables = extract_tables_all_pages(pdf, vertical_strategy="lines", horizontal_strategy="lines")
         if not tables:
             tables = extract_tables_all_pages(pdf, vertical_strategy="text", horizontal_strategy="text")
 
@@ -60,7 +73,7 @@ def parse_coop_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedState
     for tbl in tables:
         col_map: dict[str, int] = {}
         for cells in tbl:
-            low_cells = [c.lower() for c in cells]
+            low_cells = [" ".join(c.lower().split()) for c in cells]
             # Detect header row dynamically per table
             if any("narration" in c or "details" in c or "description" in c for c in low_cells) and any(
                 "balance" in c for c in low_cells
@@ -89,14 +102,21 @@ def parse_coop_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedState
                 continue
 
             if col_map:
-                narr = cells[col_map["narr"]] if col_map.get("narr", 99) < len(cells) else ""
+                raw_narr = cells[col_map["narr"]] if col_map.get("narr", 99) < len(cells) else ""
                 ref_tok = cells[col_map["ref"]] if col_map.get("ref", 99) < len(cells) else ""
                 debit = minor(cells[col_map["debit"]]) if col_map.get("debit", 99) < len(cells) else 0
                 credit = minor(cells[col_map["credit"]]) if col_map.get("credit", 99) < len(cells) else 0
                 bal = signed_minor(cells[col_map["balance"]]) if col_map.get("balance", 99) < len(cells) else None
+            elif len(cells) >= 7:
+                # Yea App 7-col layout: [Date, Value Date, Transaction Details, Ref Number, Money In, Money Out, Balance]
+                raw_narr = cells[2]
+                ref_tok = cells[3]
+                credit = minor(cells[4]) or 0
+                debit = minor(cells[5]) or 0
+                bal = signed_minor(cells[6])
             elif len(cells) >= 6:
                 # Default Co-op 6-col layout: [Trans Date, Value Date, Narration, Debit, Credit, Balance]
-                narr = cells[2]
+                raw_narr = cells[2]
                 ref_tok = ""
                 debit = minor(cells[3]) or 0
                 credit = minor(cells[4]) or 0
@@ -104,7 +124,9 @@ def parse_coop_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedState
             else:
                 continue
 
-            narr = " ".join(narr.split()).strip()
+            # Strip any embedded Value Date line when pdfplumber merges Value Date + Transaction Details on page 2+
+            cleaned_narr = _EMBEDDED_DATE_RE.sub(" ", raw_narr)
+            narr = " ".join(cleaned_narr.split()).strip()
             if not narr:
                 continue
 
@@ -116,11 +138,17 @@ def parse_coop_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedState
                 continue
 
             low = narr.lower()
-            mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:[~-]|$)", ref_tok.strip() or narr)
+            clean_ref_tok = " ".join(ref_tok.split()).strip()
+            mpesa_code_match = re.match(r"^([A-Z0-9]{10})(?:[~-]|$)", clean_ref_tok or narr)
             ref = (
                 mpesa_code_match.group(1)
                 if mpesa_code_match
-                else "COOP-" + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+                else (
+                    f"COOP-{clean_ref_tok}"
+                    if clean_ref_tok and clean_ref_tok.upper() != "EXCISE DUTY"
+                    else "COOP-"
+                    + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+                )
             )
 
             is_own_mpesa_out = "transfer to m-pesa" in low and contains_holder_phone(low, holder_phones)
