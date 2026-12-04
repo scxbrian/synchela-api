@@ -49,7 +49,7 @@ def import_providers(user: AuthUser = Depends(current_user)) -> dict:
     dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_statement", 6, 60))],
 )
 async def import_statement(
-    provider_key: str = Form(...),
+    provider_key: str = Form(default="auto"),
     file: UploadFile = File(...),
     password: str | None = Form(default=None),
     account_id: UUID | None = Form(default=None),
