@@ -88,10 +88,12 @@ def import_pdf_statement(
     password: str | None = None,
     account_id: UUID | None = None,
 ) -> ImportSummary:
-    if not is_supported_provider(provider_key):
-        raise StatementParseError(f"Unsupported provider '{provider_key}'. Submit a request to add this institution.")
+    clean_key = (provider_key or "auto").strip().lower()
+    if clean_key != "auto" and not is_supported_provider(clean_key):
+        raise StatementParseError(f"Unsupported provider '{resolved_provider}'. Submit a request to add this institution.")
 
-    parsed_stmt = parse_statement(provider_key, pdf_bytes, password)
+    parsed_stmt = parse_statement(clean_key, pdf_bytes, password)
+    resolved_provider = parsed_stmt.provider_key
     parsed_rows: list[StatementRow] = parsed_stmt.rows
     if not parsed_rows:
         raise StatementParseError("No recognizable statement rows found in PDF.")
@@ -106,8 +108,8 @@ def import_pdf_statement(
             raise StatementParseError("Target account not found or archived.")
         acct_id, acct_name = acct.id, acct.name
     else:
-        acct_id = chart.provider_account(db, user_id, provider_key)
-        acct_name = chart.provider_name(provider_key)
+        acct_id = chart.provider_account(db, user_id, resolved_provider)
+        acct_name = chart.provider_name(resolved_provider)
 
     # Snapshot live balances for the primary account AND every peer account before any writes
     touched_accts: set[UUID] = {acct_id}
@@ -205,7 +207,7 @@ def import_pdf_statement(
         existing = existing_by_ref.get(r.reference)
 
         if existing is not None:
-            if existing.source_provider not in (None, provider_key):
+            if existing.source_provider not in (None, resolved_provider):
                 dupes += 1
                 continue
 
@@ -229,7 +231,7 @@ def import_pdf_statement(
                     {
                         "t": safe_title,
                         "n": r.note,
-                        "sp": provider_key,
+                        "sp": resolved_provider,
                         "cn": r.counterparty,
                         "tid": existing.id,
                     },
@@ -253,8 +255,8 @@ def import_pdf_statement(
                     "at": r.occurred_at,
                     "rev_kind": existing.kind,
                     "t": f"Reversal: {existing.title}"[:180],
-                    "n": f"Superseded by {provider_key} statement ({r.reference})",
-                    "sp": provider_key,
+                    "n": f"Superseded by {resolved_provider} statement ({r.reference})",
+                    "sp": resolved_provider,
                     "rev_of": existing.id,
                 },
             ).scalar_one()
@@ -276,7 +278,7 @@ def import_pdf_statement(
                 "k": tx_kind,
                 "t": safe_title,
                 "n": r.note,
-                "sp": provider_key,
+                "sp": resolved_provider,
                 "ref": r_ref,
                 "cn": r.counterparty,
             },
@@ -315,7 +317,7 @@ def import_pdf_statement(
         _reanchor_opening_balance(db, user_id, aid, target_balance, earliest_at, today)
 
     return ImportSummary(
-        provider=provider_key,
+        provider=resolved_provider,
         account_id=str(acct_id),
         account_name=acct_name,
         parsed_rows=len(parsed_rows),
