@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,16 +88,23 @@ def import_pdf_statement(
     provider_key: str,
     password: str | None = None,
     account_id: UUID | None = None,
+    on_progress: Callable[[str, int], None] | None = None,
 ) -> ImportSummary:
+    if on_progress:
+        on_progress("Detecting institution & parsing PDF…", 15)
+
     clean_key = (provider_key or "auto").strip().lower()
     if clean_key != "auto" and not is_supported_provider(clean_key):
-        raise StatementParseError(f"Unsupported provider '{resolved_provider}'. Submit a request to add this institution.")
+        raise StatementParseError(f"Unsupported provider '{provider_key}'. Submit a request to add this institution.")
 
     parsed_stmt = parse_statement(clean_key, pdf_bytes, password)
     resolved_provider = parsed_stmt.provider_key
     parsed_rows: list[StatementRow] = parsed_stmt.rows
     if not parsed_rows:
         raise StatementParseError("No recognizable statement rows found in PDF.")
+
+    if on_progress:
+        on_progress(f"Categorizing {len(parsed_rows):,} rows…", 45)
 
     today = today_nairobi()
     if account_id is not None:
@@ -291,6 +299,9 @@ def import_pdf_statement(
             overwritten += 1
         else:
             imported += 1
+
+    if on_progress:
+        on_progress(f"Writing {len(parsed_rows):,} rows to ledger…", 75)
 
     if pending_entries:
         for i in range(0, len(pending_entries), BATCH_SIZE):

@@ -1,11 +1,13 @@
-from uuid import UUID
+from datetime import datetime, timezone
+from threading import Lock
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, ingest_user, require_allowed_origin
-from app.core.db import get_db
+from app.core.db import get_db, get_sessionmaker
 from app.core.errors import AppError
 from app.core.ratelimit import rate_limit
 from app.schemas.ingest import SmsIn
@@ -20,6 +22,82 @@ from app.services.statement_parser import (
 )
 
 router = APIRouter(tags=["ingest"])
+
+_IMPORT_JOBS: dict[str, dict] = {}
+_JOBS_LOCK = Lock()
+
+
+def _prune_old_jobs() -> None:
+    now = datetime.now(timezone.utc).timestamp()
+    stale = [jid for jid, j in _IMPORT_JOBS.items() if now - j["created_ts"] > 3600]
+    for jid in stale:
+        _IMPORT_JOBS.pop(jid, None)
+
+
+def _run_statement_job(
+    job_id: str,
+    user_id: UUID,
+    pdf_bytes: bytes,
+    provider_key: str,
+    password: str | None,
+    account_id: UUID | None,
+) -> None:
+    def on_progress(stage: str, pct: int) -> None:
+        with _JOBS_LOCK:
+            if job_id in _IMPORT_JOBS:
+                _IMPORT_JOBS[job_id]["stage"] = stage
+                _IMPORT_JOBS[job_id]["progress"] = pct
+
+    SessionLocal = get_sessionmaker()
+    with SessionLocal() as db:
+        try:
+            summary = import_pdf_statement(
+                db,
+                user_id,
+                pdf_bytes,
+                provider_key=provider_key,
+                password=password,
+                account_id=account_id,
+                on_progress=on_progress,
+            )
+            db.commit()
+            with _JOBS_LOCK:
+                if job_id in _IMPORT_JOBS:
+                    _IMPORT_JOBS[job_id].update(
+                        {
+                            "status": "done",
+                            "stage": "Import complete",
+                            "progress": 100,
+                            "result": {
+                                "provider": summary.provider,
+                                "account_id": summary.account_id,
+                                "account_name": summary.account_name,
+                                "parsed_rows": summary.parsed_rows,
+                                "imported": summary.imported,
+                                "overwritten": summary.overwritten,
+                                "duplicates_skipped": summary.duplicates_skipped,
+                                "failed_rows": summary.failed_rows,
+                                "latest_balance_minor": summary.latest_balance_minor,
+                            },
+                        }
+                    )
+        except Exception as exc:
+            db.rollback()
+            msg = (
+                str(exc)
+                if isinstance(exc, StatementParseError)
+                else "Statement import failed. Check PDF format or password."
+            )
+            with _JOBS_LOCK:
+                if job_id in _IMPORT_JOBS:
+                    _IMPORT_JOBS[job_id].update(
+                        {
+                            "status": "failed",
+                            "stage": "Import failed",
+                            "progress": 100,
+                            "error": msg,
+                        }
+                    )
 
 
 class ReceiptParseIn(BaseModel):
@@ -45,42 +123,60 @@ def import_providers(user: AuthUser = Depends(current_user)) -> dict:
 
 @router.post(
     "/import/statement",
-    status_code=201,
+    status_code=202,
     dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_statement", 6, 60))],
 )
 async def import_statement(
+    background_tasks: BackgroundTasks,
     provider_key: str = Form(default="auto"),
     file: UploadFile = File(...),
     password: str | None = Form(default=None),
     account_id: UUID | None = Form(default=None),
     user: AuthUser = Depends(current_user),
-    db: Session = Depends(get_db),
 ) -> dict:
     pdf_bytes = await file.read()
-    try:
-        summary = import_pdf_statement(
-            db,
-            user.id,
-            pdf_bytes,
-            provider_key=provider_key.strip().lower(),
-            password=password or None,
-            account_id=account_id,
-        )
-    except StatementParseError as exc:
-        raise AppError(str(exc)) from exc
+    if not pdf_bytes:
+        raise AppError("Uploaded PDF is empty.")
 
-    db.commit()
+    job_id = str(uuid4())
+    with _JOBS_LOCK:
+        _prune_old_jobs()
+        _IMPORT_JOBS[job_id] = {
+            "job_id": job_id,
+            "user_id": str(user.id),
+            "filename": (file.filename or "statement.pdf")[:120],
+            "status": "processing",
+            "stage": "Queued on server…",
+            "progress": 5,
+            "created_ts": datetime.now(timezone.utc).timestamp(),
+            "result": None,
+            "error": None,
+        }
+
+    background_tasks.add_task(
+        _run_statement_job,
+        job_id,
+        user.id,
+        pdf_bytes,
+        provider_key.strip().lower(),
+        password or None,
+        account_id,
+    )
     return {
-        "provider": summary.provider,
-        "account_id": summary.account_id,
-        "account_name": summary.account_name,
-        "parsed_rows": summary.parsed_rows,
-        "imported": summary.imported,
-        "overwritten": summary.overwritten,
-        "duplicates_skipped": summary.duplicates_skipped,
-        "failed_rows": summary.failed_rows,
-        "latest_balance_minor": summary.latest_balance_minor,
+        "job_id": job_id,
+        "status": "processing",
+        "stage": "Queued on server…",
+        "progress": 5,
     }
+
+
+@router.get("/import/jobs/{job_id}")
+def get_import_job(job_id: str, user: AuthUser = Depends(current_user)) -> dict:
+    with _JOBS_LOCK:
+        job = _IMPORT_JOBS.get(job_id)
+        if not job or job["user_id"] != str(user.id):
+            raise AppError("Import job not found.", status_code=404)
+        return {k: v for k, v in job.items() if k not in ("user_id", "created_ts")}
 
 
 @router.post(
@@ -98,35 +194,27 @@ async def request_provider(
 ) -> dict:
     pdf_bytes = await file.read() if file is not None else None
     try:
-        request_id = create_provider_request(
+        req_id = create_provider_request(
             db,
             user.id,
             category=category,
             institution_name=institution_name,
             notes=notes,
-            pdf_bytes=pdf_bytes or None,
+            pdf_bytes=pdf_bytes,
         )
     except StatementParseError as exc:
         raise AppError(str(exc)) from exc
 
     db.commit()
-    return {"ok": True, "request_id": request_id, "status": "pending"}
+    return {"id": req_id, "status": "queued"}
 
 
 @router.post(
     "/import/receipt",
-    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_receipt", 20, 60))],
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_receipt", 30, 60))],
 )
-def parse_receipt(
-    body: ReceiptParseIn,
-    user: AuthUser = Depends(current_user),
-) -> dict:
-    parsed = parse_receipt_payload(qr_text=body.qr_text, raw_text=body.raw_text)
-    return {
-        "merchant": parsed.merchant,
-        "total_minor": parsed.total_minor,
-        "vat_minor": parsed.vat_minor,
-        "occurred_on": parsed.occurred_on,
-        "invoice_number": parsed.invoice_number,
-        "qr_url": parsed.qr_url,
-    }
+def parse_receipt(body: ReceiptParseIn, user: AuthUser = Depends(current_user)) -> dict:
+    try:
+        return parse_receipt_payload(qr_text=body.qr_text, raw_text=body.raw_text)
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
