@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, require_allowed_origin
@@ -192,6 +192,71 @@ def update_account(
     db.commit()
     return {"account": acct}
 
+@router.post("/categories/recategorize", dependencies=[Depends(require_allowed_origin)])
+def recategorize_uncategorised_history(
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    uncat_rows = db.execute(
+        text(
+            "SELECT id, kind FROM ledger_accounts"
+            " WHERE user_id = :u AND name IN (:exp, :inc)"
+        ),
+        {"u": user.id, "exp": chart.UNCATEGORISED, "inc": chart.UNCATEGORISED_INCOME},
+    ).all()
+    uncat_by_kind = {r.kind: r.id for r in uncat_rows}
+    if not uncat_by_kind:
+        return {"ok": True, "updated": 0}
+
+    stmt = text(
+        "SELECT e.id AS entry_id, e.ledger_account_id AS old_cat_id,"
+        "       a.kind AS kind, t.kind AS tx_kind, t.counterparty_name, t.counterparty_ref"
+        " FROM entries e"
+        " JOIN transactions t ON t.id = e.transaction_id"
+        " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+        " WHERE e.user_id = :u"
+        "   AND e.ledger_account_id IN :uncat_ids"
+    ).bindparams(bindparam("uncat_ids", expanding=True))
+
+    candidates = db.execute(
+        stmt,
+        {"u": user.id, "uncat_ids": list(uncat_by_kind.values())},
+    ).all()
+
+    updated = 0
+    for row in candidates:
+        matched_id = categorizer.resolve_category(
+            db,
+            user.id,
+            account_kind=row.kind,
+            tx_kind=row.tx_kind or "",
+            counterparty=row.counterparty_name,
+            counterparty_ref=row.counterparty_ref,
+        )
+        if matched_id is None or matched_id == row.old_cat_id:
+            continue
+
+        db.execute(
+            text("UPDATE entries SET ledger_account_id = :new_cat WHERE id = :eid AND user_id = :u"),
+            {"new_cat": matched_id, "eid": row.entry_id, "u": user.id},
+        )
+        db.execute(
+            text(
+                "INSERT INTO category_audit_log"
+                " (user_id, entry_id, old_account_id, new_account_id, changed_by)"
+                " VALUES (:u, :eid, :old_c, :new_c, 'rule')"
+            ),
+            {
+                "u": user.id,
+                "eid": row.entry_id,
+                "old_c": row.old_cat_id,
+                "new_c": matched_id,
+            },
+        )
+        updated += 1
+
+    db.commit()
+    return {"ok": True, "updated": updated}
 
 @router.get("/categories/{category_id}")
 def get_category(

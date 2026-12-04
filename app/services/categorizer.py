@@ -54,20 +54,16 @@ def normalize_merchant_key(name: str | None) -> str | None:
     return cleaned[:120]
 
 
-def resolve_expense_category(
+def resolve_category(
     db: Any,
     user_id: UUID,
     *,
-    tx_kind: str,
-    counterparty: str | None,
-    counterparty_ref: str | None,
+    account_kind: str = "expense",
+    tx_kind: str = "",
+    counterparty: str | None = None,
+    counterparty_ref: str | None = None,
 ) -> UUID:
-    """Resolve an expense category account ID:
-    1. User's learned rule by counterparty_ref (phone number or till/paybill code)
-    2. User's learned rule by normalized merchant_key (e.g. 'naivas')
-    3. Built-in Kenyan merchant hints for named tills/paybills/merchants (never phone numbers)
-    4. Fallback to Uncategorised
-    """
+    """Resolve an expense or income category account ID using learned user rules + built-in merchant hints."""
     norm_ref = (
         normalize_phone(counterparty_ref)
         if counterparty_ref and is_phone_number(counterparty_ref)
@@ -75,16 +71,16 @@ def resolve_expense_category(
     )
     merchant_key = normalize_merchant_key(counterparty)
 
-    # 1. Exact counterparty_ref rule (works for learned phone numbers AND till/paybill numbers)
+    # 1. Exact counterparty_ref rule (phone number or till/paybill code)
     if norm_ref:
         cat_id = db.execute(
             text(
                 "SELECT r.category_account_id FROM categorization_rules r"
                 " JOIN ledger_accounts a ON a.id = r.category_account_id"
                 " WHERE r.user_id = :u AND r.match_type = 'counterparty_ref' AND r.match_value = :v"
-                "   AND a.kind = 'expense' AND a.archived_at IS NULL"
+                "   AND a.kind = :kind AND a.archived_at IS NULL"
             ),
-            {"u": user_id, "v": norm_ref},
+            {"u": user_id, "v": norm_ref, "kind": account_kind},
         ).scalar_one_or_none()
         if cat_id is not None:
             db.execute(
@@ -103,9 +99,9 @@ def resolve_expense_category(
                 "SELECT r.category_account_id FROM categorization_rules r"
                 " JOIN ledger_accounts a ON a.id = r.category_account_id"
                 " WHERE r.user_id = :u AND r.match_type = 'merchant_key' AND r.match_value = :v"
-                "   AND a.kind = 'expense' AND a.archived_at IS NULL"
+                "   AND a.kind = :kind AND a.archived_at IS NULL"
             ),
-            {"u": user_id, "v": merchant_key},
+            {"u": user_id, "v": merchant_key, "kind": account_kind},
         ).scalar_one_or_none()
         if cat_id is not None:
             db.execute(
@@ -117,17 +113,35 @@ def resolve_expense_category(
             )
             return cat_id
 
-    # 3. Built-in Kenyan Till/PayBill/Merchant defaults (never auto-guess raw phone numbers)
-    is_business_flow = tx_kind in {"mpesa.paybill", "mpesa.till", "coop.till_payment", "coop.card_purchase"}
-    if merchant_key and (is_business_flow or not is_phone_number(counterparty)):
-        haystack = f" {merchant_key} "
-        for keywords, category_name in _BUILTIN_MERCHANT_CATEGORIES:
-            if any(kw in haystack for kw in keywords):
-                return chart.get_or_create_account(db, user_id, category_name, "expense")
+    # 3. Built-in Kenyan Till/PayBill/Merchant defaults (expenses only)
+    if account_kind == "expense":
+        is_business_flow = tx_kind in {"mpesa.paybill", "mpesa.till", "coop.till_payment", "coop.card_purchase"}
+        if merchant_key and (is_business_flow or not is_phone_number(counterparty)):
+            haystack = f" {merchant_key} "
+            for keywords, category_name in _BUILTIN_MERCHANT_CATEGORIES:
+                if any(kw in haystack for kw in keywords):
+                    return chart.get_or_create_account(db, user_id, category_name, "expense")
+        return chart.get_or_create_account(db, user_id, chart.UNCATEGORISED, "expense")
 
-    # 4. Uncategorised (will trigger user prompt in UI, especially for phone numbers)
-    return chart.get_or_create_account(db, user_id, chart.UNCATEGORISED, "expense")
+    return chart.get_or_create_account(db, user_id, chart.UNCATEGORISED_INCOME, "income")
 
+
+def resolve_expense_category(
+    db: Any,
+    user_id: UUID,
+    *,
+    tx_kind: str,
+    counterparty: str | None,
+    counterparty_ref: str | None,
+) -> UUID:
+    return resolve_category(
+        db,
+        user_id,
+        account_kind="expense",
+        tx_kind=tx_kind,
+        counterparty=counterparty,
+        counterparty_ref=counterparty_ref,
+    )
 
 def save_rule(
     db: Any,
