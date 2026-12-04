@@ -13,6 +13,7 @@ from sqlalchemy import text
 PROVIDER_ACCOUNTS: dict[str, tuple[str, str]] = {
     "mpesa": ("M-Pesa", "mpesa"),
     "coop": ("Co-op Bank", "bank"),
+    "mshwari": ("M-Shwari", "savings"),
     "ziidi": ("Ziidi", "mmf"),
     "etica": ("Etica", "mmf"),
     "cic": ("CIC MMF", "mmf"),
@@ -47,6 +48,11 @@ MMF_ALIASES: tuple[tuple[str, str], ...] = (
     ("madison", "madison"),
     ("jubilee", "jubilee"),
     ("mali", "mali"),
+)
+
+SAVINGS_ALIASES: tuple[tuple[str, str], ...] = (
+    ("m-shwari", "mshwari"),
+    ("mshwari", "mshwari"),
 )
 
 UNCATEGORISED = "Uncategorised"
@@ -104,6 +110,7 @@ def provider_account(db: Any, user_id: UUID, provider: str) -> UUID:
     name, subtype = PROVIDER_ACCOUNTS[provider]
     return get_or_create_account(db, user_id, name, "asset", subtype)
 
+
 def match_mmf_provider(counterparty: str | None) -> str | None:
     """Return a canonical MMF provider key if the counterparty name matches a known Kenyan MMF."""
     if not counterparty:
@@ -119,14 +126,31 @@ def match_mmf_provider(counterparty: str | None) -> str | None:
     return None
 
 
-def resolve_own_account(db: Any, user_id: UUID, counterparty: str | None, *, exclude_provider: str = "mpesa") -> tuple[UUID, str] | None:
-    """Resolve a counterparty name to one of the user's own asset/liability accounts or a known MMF."""
+def match_savings_provider(counterparty: str | None) -> str | None:
+    """Return a canonical savings provider key (e.g. M-Shwari) if the counterparty matches."""
+    if not counterparty:
+        return None
+    norm = " ".join(counterparty.lower().split())
+    for keyword, provider_key in SAVINGS_ALIASES:
+        if keyword in norm:
+            return provider_key
+    return None
+
+
+def resolve_own_account(
+    db: Any, user_id: UUID, counterparty: str | None, *, exclude_provider: str = "mpesa"
+) -> tuple[UUID, str] | None:
+    """Resolve a counterparty name to one of the user's own asset/liability accounts, MMF, or savings wallet."""
     if not counterparty:
         return None
 
     mmf_key = match_mmf_provider(counterparty)
     if mmf_key and mmf_key != exclude_provider:
         return provider_account(db, user_id, mmf_key), provider_name(mmf_key)
+
+    savings_key = match_savings_provider(counterparty)
+    if savings_key and savings_key != exclude_provider:
+        return provider_account(db, user_id, savings_key), provider_name(savings_key)
 
     norm = " ".join(counterparty.lower().split())
     excluded_name = PROVIDER_ACCOUNTS.get(exclude_provider, ("", ""))[0].lower()

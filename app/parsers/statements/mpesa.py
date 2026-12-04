@@ -28,18 +28,28 @@ _TITLE_RULES = (
 )
 
 
-def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
+def _mpesa_meta(details: str, *, inflow: bool = False) -> tuple[str, str | None, str | None]:
     clean = re.sub(r"\s+", " ", details).strip()
     if not clean:
         return "M-Pesa Transaction", None, None
+
+    savings_key = chart.match_savings_provider(clean)
+    if savings_key:
+        savings_name = chart.provider_name(savings_key)
+        title = f"From {savings_name}" if inflow else f"To {savings_name}"
+        return title, savings_name, savings_key
+
     mmf_key = chart.match_mmf_provider(clean)
     if mmf_key:
         mmf_name = chart.provider_name(mmf_key)
         return f"{mmf_name} Transfer", mmf_name, mmf_key
+
     if "400200" in clean or "co-op" in clean.lower():
         return "Co-op Bank Transfer", "Co-op Bank", "coop"
+
     if clean.lower().startswith("airtime purchase"):
         return "Airtime", None, None
+
     pochi_match = re.match(
         r"^(?:Small Business Payment|Customer Payment to Small Business)(?:\s+(?:to|-))?\s+(.+)$",
         clean,
@@ -49,12 +59,14 @@ def _mpesa_meta(details: str) -> tuple[str, str | None, str | None]:
         target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", pochi_match.group(1), flags=re.I).strip()
         title = f"Pochi La Biashara · {target}" if target else "Pochi La Biashara"
         return title[:180], (target[:120] or "Pochi La Biashara"), None
+
     for pat, prefix in _TITLE_RULES:
         m = re.match(pat, clean, re.I)
         if m:
             target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", m.group(1), flags=re.I).strip()
             title = f"{prefix}{target}".strip() if target else clean
             return (title or clean)[:180], (target[:120] or None), None
+
     return clean[:180], None, None
 
 
@@ -115,7 +127,7 @@ def parse_mpesa_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedStat
             else:
                 continue
 
-            title, cp, target_prov = _mpesa_meta(details)
+            title, cp, target_prov = _mpesa_meta(details, inflow=inflow)
             if target_prov:
                 kind = "transfer"
             elif not inflow and any(w in details.lower() for w in FEE_WORDS):
