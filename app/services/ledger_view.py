@@ -405,3 +405,95 @@ def get_insights_breakdown(
         "channels": [{"name": r.channel, "minor": int(r.minor), "count": int(r.tx_count)} for r in channel_rows],
         "counterparties": [{"name": r.name, "minor": int(r.minor), "count": int(r.tx_count)} for r in cp_rows],
     }
+
+def get_category_detail(
+    db: Any,
+    user_id: UUID,
+    category_id: UUID,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any] | None:
+    cat = db.execute(
+        text(
+            "SELECT id, name, kind, archived_at FROM ledger_accounts"
+            " WHERE id = :cid AND user_id = :u AND kind IN ('expense', 'income')"
+        ),
+        {"cid": category_id, "u": user_id},
+    ).one_or_none()
+    if cat is None:
+        return None
+
+    stats = db.execute(
+        text(
+            """
+            SELECT
+              COUNT(DISTINCT t.id) AS entry_count,
+              COALESCE(SUM(CASE WHEN e.amount_minor < 0 THEN -e.amount_minor ELSE 0 END), 0) AS total_in_minor,
+              COALESCE(SUM(CASE WHEN e.amount_minor > 0 THEN e.amount_minor ELSE 0 END), 0) AS total_out_minor,
+              COUNT(DISTINCT wallet_e.ledger_account_id) AS account_count,
+              MIN(t.occurred_on) AS first_seen,
+              MAX(t.occurred_on) AS last_seen
+            FROM entries e
+            JOIN transactions t ON t.id = e.transaction_id
+            LEFT JOIN entries wallet_e
+              ON wallet_e.transaction_id = t.id
+              AND wallet_e.ledger_account_id <> e.ledger_account_id
+            LEFT JOIN ledger_accounts wallet_a
+              ON wallet_a.id = wallet_e.ledger_account_id
+              AND wallet_a.kind IN ('asset', 'liability')
+            WHERE e.user_id = :u
+              AND e.ledger_account_id = :cid
+              AND t.kind <> 'opening'
+            """
+        ),
+        {"u": user_id, "cid": category_id},
+    ).one()
+
+    distinct_wallets = db.execute(
+        text(
+            """
+            SELECT DISTINCT wa.name
+            FROM entries e
+            JOIN transactions t ON t.id = e.transaction_id
+            JOIN entries we ON we.transaction_id = t.id
+            JOIN ledger_accounts wa ON wa.id = we.ledger_account_id
+            WHERE e.user_id = :u
+              AND e.ledger_account_id = :cid
+              AND t.kind <> 'opening'
+              AND wa.kind IN ('asset', 'liability')
+            ORDER BY wa.name
+            """
+        ),
+        {"u": user_id, "cid": category_id},
+    ).scalars().all()
+
+    rows, total = list_transactions(
+        db,
+        user_id,
+        None,
+        category=cat.name,
+        all_time=True,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "category": {
+            "id": str(cat.id),
+            "name": cat.name,
+            "kind": cat.kind,
+            "archived": cat.archived_at is not None,
+        },
+        "summary": {
+            "total_in_minor": int(stats.total_in_minor or 0),
+            "total_out_minor": int(stats.total_out_minor or 0),
+            "entry_count": int(stats.entry_count or 0),
+            "account_count": len(distinct_wallets),
+            "accounts": list(distinct_wallets),
+            "first_seen": stats.first_seen.isoformat() if stats.first_seen else None,
+            "last_seen": stats.last_seen.isoformat() if stats.last_seen else None,
+        },
+        "total": total,
+        "transactions": rows,
+    }

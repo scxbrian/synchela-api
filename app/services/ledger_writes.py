@@ -331,3 +331,46 @@ def archive_account(db: Any, user_id: UUID, account_id: UUID) -> dict[str, Any]:
 
 def delete_user_account(db: Any, user_id: UUID) -> None:
     db.execute(text("SELECT purge_user_account(:u)"), {"u": user_id})
+
+PROTECTED_ACCOUNTS = {
+    chart.UNCATEGORISED,
+    chart.UNCATEGORISED_INCOME,
+    chart.FEES,
+}
+
+
+def rename_account(db: Any, user_id: UUID, account_id: UUID, *, name: str) -> dict:
+    clean = name.strip()
+    if not clean:
+        raise LedgerWriteError("Category name cannot be empty.")
+
+    row = db.execute(
+        text("SELECT id, name, kind, subtype, archived_at FROM ledger_accounts WHERE id = :id AND user_id = :u"),
+        {"id": account_id, "u": user_id},
+    ).one_or_none()
+    if row is None or row.archived_at is not None:
+        raise NotFoundError("Category not found.")
+    if row.name in PROTECTED_ACCOUNTS:
+        raise LedgerWriteError(f'"{row.name}" is a built-in system category and cannot be renamed.')
+
+    conflict = db.execute(
+        text(
+            "SELECT id FROM ledger_accounts"
+            " WHERE user_id = :u AND kind = :k AND lower(name) = lower(:n) AND id <> :id"
+        ),
+        {"u": user_id, "k": row.kind, "n": clean, "id": account_id},
+    ).scalar_one_or_none()
+    if conflict is not None:
+        raise LedgerWriteError(f'A category named "{clean}" already exists.')
+
+    db.execute(
+        text("UPDATE ledger_accounts SET name = :n WHERE id = :id AND user_id = :u"),
+        {"n": clean, "id": account_id, "u": user_id},
+    )
+    return {
+        "id": str(row.id),
+        "name": clean,
+        "kind": row.kind,
+        "subtype": row.subtype,
+        "archived": False,
+    }

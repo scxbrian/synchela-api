@@ -46,3 +46,7 @@ class AccountCreateIn(BaseModel):
 class AccountBalanceIn(BaseModel):
     balance_minor: int
     occurred_at: AwareDatetime | None = None
+
+
+class AccountUpdateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)

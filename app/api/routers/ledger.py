@@ -12,6 +12,7 @@ from app.core.errors import AppError, NotFound
 from app.schemas.ledger import (
     AccountBalanceIn,
     AccountCreateIn,
+    AccountUpdateIn,
     ManualTransactionIn,
     RecategoriseIn,
     TransactionMetaIn,
@@ -178,6 +179,31 @@ def anchor_account_balance(
         "balance_minor": body.balance_minor,
         "opening_transaction_id": str(tx_id) if tx_id else None,
     }
+
+@router.patch("/accounts/{account_id}", dependencies=[Depends(require_allowed_origin)])
+def update_account(
+    account_id: UUID,
+    body: AccountUpdateIn,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    acct = _run_write(ledger_writes.rename_account, db, user.id, account_id, name=body.name)
+    db.commit()
+    return {"account": acct}
+
+
+@router.get("/categories/{category_id}")
+def get_category(
+    category_id: UUID,
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    detail = ledger_view.get_category_detail(db, user.id, category_id, limit=limit, offset=offset)
+    if detail is None:
+        raise NotFound("Category not found.")
+    return detail
 
 
 @router.delete("/accounts/{account_id}", dependencies=[Depends(require_allowed_origin)])

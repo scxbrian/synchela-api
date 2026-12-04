@@ -68,6 +68,11 @@ STANDARD_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("Savings & Investments", "expense"),
     ("Salary & Income", "income"),
     ("Side Hustle", "income"),
+    ("Client & Freelance", "income"),
+    ("Business & Sales", "income"),
+    ("Gifts & Family", "income"),
+    ("Refunds & Reversals", "income"),
+    ("Chama & Group Payouts", "income"),
 )
 
 _FIND = text("SELECT id FROM ledger_accounts WHERE user_id = :u AND kind = :k AND name = :n")
