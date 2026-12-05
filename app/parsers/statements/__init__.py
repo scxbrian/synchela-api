@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.parsers.statements.base import ParsedStatement, StatementParseError, StatementRow, open_pdf
 from app.parsers.statements.coop import parse_coop_pdf
+from app.parsers.statements.equity import parse_equity_pdf
 from app.parsers.statements.etica import parse_etica_pdf
 from app.parsers.statements.mpesa import parse_mpesa_pdf
 
@@ -11,6 +12,7 @@ SUPPORTED_PROVIDERS: tuple[dict[str, str], ...] = (
     {"key": "mpesa", "name": "Safaricom M-Pesa", "category": "mobile_money"},
     {"key": "etica", "name": "Etica Capital MMF", "category": "mmf"},
     {"key": "coop", "name": "Co-operative Bank", "category": "bank"},
+    {"key": "equity", "name": "Equity Bank", "category": "bank"},
 )
 _PROVIDER_META = {p["key"]: p for p in SUPPORTED_PROVIDERS}
 
@@ -18,6 +20,7 @@ _PARSERS = {
     "mpesa": parse_mpesa_pdf,
     "etica": parse_etica_pdf,
     "coop": parse_coop_pdf,
+    "equity": parse_equity_pdf,
 }
 
 
@@ -40,9 +43,15 @@ def detect_provider(pdf_bytes: bytes, password: str | None = None) -> str:
         return "coop"
     if "etica" in header or "fundops@eticacapital" in header:
         return "etica"
+    if (
+        "equity bank" in header
+        or ("statement of account" in header and "equity" in header)
+        or "equity ordinary account" in header
+    ):
+        return "equity"
 
     raise StatementParseError(
-        "Could not auto-detect institution from this PDF. Select a supported provider (M-Pesa, Co-op Bank, or Etica MMF)."
+        "Could not auto-detect institution from this PDF. Select a supported provider (M-Pesa, Co-op Bank, Equity Bank, or Etica MMF)."
     )
 
 

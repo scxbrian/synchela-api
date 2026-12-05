@@ -3,7 +3,7 @@
 import re
 from datetime import datetime
 
-from app.parsers import coop, etica, mpesa, ziidi
+from app.parsers import coop, equity, etica, mpesa, ziidi
 from app.parsers.common import looks_like_otp, normalise
 from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
 
@@ -15,6 +15,9 @@ _PROVIDERS = {
     "ziidi": ziidi.parse,
     "eticaltd": etica.parse,
     "coopbank": coop.parse,
+    "equity": equity.parse,
+    "equitybank": equity.parse,
+    "equitel": equity.parse,
 }
 
 
