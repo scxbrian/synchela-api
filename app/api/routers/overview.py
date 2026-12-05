@@ -182,10 +182,15 @@ def reconciliation_status(
                         "message_id": str(m.message_id),
                         "transaction_id": str(m.transaction_id) if m.transaction_id else None,
                         "reference": m.reference,
+                        "title": m.title,
                         "occurred_at": m.occurred_at,
                         "expected_minor": m.expected_minor,
                         "reported_minor": m.reported_minor,
                         "delta_minor": m.delta_minor,
+                        "step_delta_minor": m.step_delta_minor,
+                        "is_root_cause": m.is_root_cause,
+                        "reason": m.reason,
+                        "fix_hint": m.fix_hint,
                     }
                     for m in rep.mismatches
                 ],

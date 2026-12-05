@@ -15,10 +15,15 @@ class Mismatch:
     message_id: UUID
     transaction_id: UUID | None
     reference: str | None
+    title: str | None
     occurred_at: str
     expected_minor: int
     reported_minor: int
     delta_minor: int
+    step_delta_minor: int
+    is_root_cause: bool
+    reason: str
+    fix_hint: str
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,7 @@ def _post_opening_balance(
         {
             "u": user_id,
             "at": at,
-            "title": f"{label} opening balance",
+            "title": f"{label} balance adjustment",
             "note": note,
         },
     ).scalar_one()
@@ -96,7 +101,7 @@ def set_account_balance(
     at: datetime | None = None,
     note: str = "Anchored to user-specified current account balance",
 ) -> UUID | None:
-    """Anchor an asset/liability account to `target_balance_minor` via a balanced opening entry."""
+    """Anchor an asset/liability account to `target_balance_minor` via a balanced adjustment entry."""
     acct = db.execute(
         text(
             "SELECT id, name, kind, archived_at FROM ledger_accounts"
@@ -164,7 +169,6 @@ def sync_provider_from_latest_message(db: Any, user_id: UUID, provider: str) -> 
 
     account_id = chart.provider_account(db, user_id, provider)
 
-    # Sum of ledger entries up to and including the SMS's linked transaction (or timestamp).
     if latest.transaction_id is not None:
         tx_meta = db.execute(
             text("SELECT occurred_at, created_at FROM transactions WHERE id = :t"),
@@ -236,6 +240,50 @@ def sync_all_from_latest_messages(db: Any, user_id: UUID) -> dict[str, UUID]:
     return anchored
 
 
+def _diagnose_mismatch(
+    provider: str,
+    *,
+    is_first_check: bool,
+    step_delta_minor: int,
+    delta_minor: int,
+) -> tuple[bool, str, str]:
+    """Return (is_root_cause, reason, fix_hint) for a running balance discrepancy."""
+    if step_delta_minor == 0:
+        return (
+            False,
+            "Carried forward from an earlier balance gap",
+            "This transaction itself matched; fixing the earlier root-cause gap resolves it.",
+        )
+
+    abs_step = abs(step_delta_minor)
+    if is_first_check:
+        return (
+            True,
+            "Missing opening balance before your first synced message",
+            "Sync to the reported balance or import your earlier PDF statement.",
+        )
+
+    if provider == "ziidi" and abs_step <= 5000:
+        return (
+            True,
+            "Unlogged Ziidi MMF daily interest / yield accrual",
+            "Sync balance to record the accrued interest, or import your Ziidi statement.",
+        )
+
+    if abs_step <= 500:
+        return (
+            True,
+            "Small rounding or unparsed tariff/Fuliza fee difference",
+            "Tap Sync balance to post a minor adjustment entry.",
+        )
+
+    return (
+        True,
+        "Missed SMS or unrecorded transfer/fee before this entry",
+        "Import your PDF statement to fill the missing transaction, or tap Sync balance.",
+    )
+
+
 def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: bool = True) -> ReconciliationReport:
     """Reconcile a provider asset account against reported balances in parsed SMS messages."""
     account_id = chart.provider_account(db, user_id, provider)
@@ -290,55 +338,74 @@ def reconcile_provider(db: Any, user_id: UUID, provider: str, *, apply_opening: 
             )
             opening_balance_minor = delta_needed
 
-    base_balance = int(
-        db.execute(
-            text(
-                "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
-                " JOIN transactions t ON t.id = e.transaction_id"
-                " WHERE e.user_id = :u AND e.ledger_account_id = :a AND t.kind = 'opening'"
-            ),
-            {"u": user_id, "a": account_id},
-        ).scalar_one()
-    )
-    running_balance = base_balance
-
+    # Walk ALL ledger transactions chronologically (including 'opening' balance adjustments)
+    # so adjustments dated at a specific point in time resolve discrepancies from that point onward.
     tx_rows = db.execute(
         text(
-            "SELECT t.id AS tx_id, COALESCE(sum(e.amount_minor), 0) AS delta"
+            "SELECT t.id AS tx_id, t.kind, t.title, t.occurred_at, COALESCE(sum(e.amount_minor), 0) AS delta"
             " FROM transactions t"
             " JOIN entries e ON e.transaction_id = t.id"
-            " WHERE t.user_id = :u AND e.ledger_account_id = :a AND t.kind <> 'opening'"
-            " GROUP BY t.id, t.occurred_at, t.created_at"
+            " WHERE t.user_id = :u AND e.ledger_account_id = :a"
+            " GROUP BY t.id, t.kind, t.title, t.occurred_at, t.created_at"
             " ORDER BY t.occurred_at ASC, t.created_at ASC, t.id ASC"
         ),
         {"u": user_id, "a": account_id},
     ).all()
-    tx_deltas = {r.tx_id: int(r.delta) for r in tx_rows}
-    ordered_tx_ids = [r.tx_id for r in tx_rows]
+
+    latest_anchor_at: datetime | None = None
+    for r in tx_rows:
+        if r.kind == "opening" and (latest_anchor_at is None or r.occurred_at > latest_anchor_at):
+            latest_anchor_at = r.occurred_at
 
     msg_by_tx: dict[UUID, Any] = {}
     for r in rows:
         if r.transaction_id is not None and r.transaction_id not in msg_by_tx:
             msg_by_tx[r.transaction_id] = r
 
+    running_balance = 0
     checked = 0
+    prev_delta = 0
     mismatches: list[Mismatch] = []
-    for tx_id in ordered_tx_ids:
-        running_balance += tx_deltas.get(tx_id, 0)
-        msg = msg_by_tx.get(tx_id)
+
+    for r in tx_rows:
+        running_balance += int(r.delta)
+        if r.kind == "opening":
+            prev_delta = 0
+            continue
+
+        msg = msg_by_tx.get(r.tx_id)
         if msg is not None and msg.reported_minor is not None:
             checked += 1
             reported = int(msg.reported_minor)
-            if running_balance != reported:
+            delta = reported - running_balance
+            step_delta = delta - prev_delta
+            prev_delta = delta
+
+            # Ignore historical pre-anchor entries once the user has explicitly anchored at a later point
+            if latest_anchor_at is not None and r.occurred_at <= latest_anchor_at:
+                continue
+
+            if delta != 0:
+                is_root, reason, fix_hint = _diagnose_mismatch(
+                    provider,
+                    is_first_check=(checked == 1),
+                    step_delta_minor=step_delta,
+                    delta_minor=delta,
+                )
                 mismatches.append(
                     Mismatch(
                         message_id=msg.message_id,
-                        transaction_id=tx_id,
+                        transaction_id=r.tx_id,
                         reference=msg.reference,
+                        title=r.title,
                         occurred_at=msg.occurred_at or msg.received_at.isoformat(),
                         expected_minor=running_balance,
                         reported_minor=reported,
-                        delta_minor=reported - running_balance,
+                        delta_minor=delta,
+                        step_delta_minor=step_delta,
+                        is_root_cause=is_root,
+                        reason=reason,
+                        fix_hint=fix_hint,
                     )
                 )
 
