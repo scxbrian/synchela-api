@@ -64,8 +64,17 @@ def _verify_state(cookie_val: str | None, state_param: str | None, provider: str
     expected = hmac.new(_signing_key(), raw.encode("ascii"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         raise Unauthorized("OAuth state signature mismatch.")
-    data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
-    if data.get("p") != provider or int(data.get("exp", 0)) < int(time.time()):
+    try:
+        data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        signed_provider = data.get("p")
+        # `.get("exp", 0)` only defaults an ABSENT key: an explicit null, or any
+        # non-numeric value, reached int() and raised, turning a failed verification
+        # into a 500. The signature has already matched at this point, so this is
+        # defensive, but it must still fail as an authorization error.
+        expires_at = int(data.get("exp") or 0)
+    except (ValueError, TypeError):
+        raise Unauthorized("Malformed OAuth state.") from None
+    if signed_provider != provider or expires_at < int(time.time()):
         raise Unauthorized("OAuth state expired.")
 
 
