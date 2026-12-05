@@ -7,10 +7,10 @@ read from your real SMS (names and numbers replaced).
 from datetime import UTC, datetime
 
 import pytest
+from sms_fixtures import load_cases
 from sqlalchemy import text
 
 from app.services.intake import ingest_sms
-from sms_fixtures import load_cases
 
 CASES = load_cases()
 

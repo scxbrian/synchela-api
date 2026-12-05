@@ -7,7 +7,7 @@ from app.parsers import coop, etica, mpesa, ziidi
 from app.parsers.common import looks_like_otp, normalise
 from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
 
-__all__ = ["Ignored", "Parsed", "ParseResult", "Unrecognised", "parse_message"]
+__all__ = ["Ignored", "ParseResult", "Parsed", "Unrecognised", "parse_message"]
 
 # The allow-list. Only these senders are ever interpreted; anything else is Unrecognised.
 _PROVIDERS = {

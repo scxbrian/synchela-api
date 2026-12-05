@@ -42,7 +42,7 @@ def _parse_coop_date(raw: str) -> datetime | None:
 
 
 def _extract_account_no(page1_text: str) -> str | None:
-    m = re.search(r"Account(?:\s+(?:No|Number))?\s*:?\s*(\d{10,16})\b", page1_text, re.I)
+    m = re.search(r"Account(?:\s+(?:No|Number))?\s*:?\s*(\d{10,16})\b", page1_text, re.IGNORECASE)
     return m.group(1) if m else None
 
 

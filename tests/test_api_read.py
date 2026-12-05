@@ -3,16 +3,16 @@
 from datetime import date
 
 import pytest
-
-from app.services import auth
 from test_api_auth import EMAIL, PASSWORD, login, make_client, user  # noqa: F401  (fixtures)
 from test_overview import populate
+
+from app.services import auth
 
 TODAY = date(2026, 11, 15)
 
 
 @pytest.fixture
-def signed_in(make_client, session, user, monkeypatch):  # noqa: F811
+def signed_in(make_client, session, user, monkeypatch):
     """A client signed in as a user whose ledger is the two-month example, 'today' = 15 Nov 2026."""
     monkeypatch.setattr("app.api.routers.overview.today_nairobi", lambda: TODAY)
     populate(session, user)
@@ -87,7 +87,7 @@ def test_search_text_cannot_run_as_sql(signed_in):
 
 
 # ---- people ------------------------------------------------------------------------------
-def test_each_user_sees_only_their_own_ledger(signed_in, make_client, session):  # noqa: F811
+def test_each_user_sees_only_their_own_ledger(signed_in, make_client, session):
     auth.create_user(session, "other@example.com", "Other", PASSWORD)
     other = make_client()
     assert other.post("/api/auth/login", json={"email": "other@example.com", "password": PASSWORD}).status_code == 200

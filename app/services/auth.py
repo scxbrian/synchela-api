@@ -6,7 +6,7 @@ the caller.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -15,8 +15,6 @@ from sqlalchemy import text
 from app.core import security
 from app.core.errors import TooManyRequests, Unauthorized
 from app.services import chart
-
-
 
 SESSION_IDLE = timedelta(minutes=15)  # signed out after this long without use
 SESSION_MAX = timedelta(hours=24)  # and never stays signed in longer than this
@@ -183,7 +181,7 @@ def verify_user_pin(db: Any, user_id: UUID, pin: str) -> bool:
     if row is None or not row.pin_hash:
         raise Unauthorized("No App PIN is set on this account.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if row.pin_locked_until is not None and row.pin_locked_until > now:
         raise TooManyRequests("Too many PIN attempts. Try again in 15 minutes.")
 

@@ -7,7 +7,7 @@ from app.core.clock import NAIROBI
 from app.parsers.common import AMOUNT, to_minor
 from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
 
-_INSUFFICIENT = re.compile(r"^Failed\. You have insufficient balance in your M-PESA", re.I)
+_INSUFFICIENT = re.compile(r"^Failed\. You have insufficient balance in your M-PESA", re.IGNORECASE)
 
 _PATTERN = re.compile(
     r"^You have successfully (?P<verb>invested|withdrawn) Ksh\. ?(?P<amt>" + AMOUNT + r")"

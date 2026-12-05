@@ -8,10 +8,9 @@ from datetime import UTC, datetime
 
 import pytest
 from alembic import command
+from conftest import alembic_config
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-
-from conftest import alembic_config
 
 NOON = datetime(2026, 11, 14, 9, 0, tzinfo=UTC)
 
@@ -125,9 +124,10 @@ def test_the_whole_ledger_always_sums_to_zero(db, world):
     total = db.execute(text("SELECT sum(amount_minor) FROM entries WHERE user_id = :u"), {"u": u}).scalar_one()
     assert total == 0
     # Balances come straight out of the entries: 6,500,000 - 1,000,000 = 5,500,000 in the bank.
-    balance = lambda account: db.execute(
-        text("SELECT sum(amount_minor) FROM entries WHERE ledger_account_id = :a"), {"a": account}
-    ).scalar_one()
+    def balance(account):
+        return db.execute(
+            text("SELECT sum(amount_minor) FROM entries WHERE ledger_account_id = :a"), {"a": account}
+        ).scalar_one()
     assert balance(world["bank"]) == 5_500_000
     assert balance(world["mpesa"]) == 1_000_000 - 234_000
     assert -balance(world["salary"]) == 6_500_000  # income is stored negative
@@ -286,12 +286,10 @@ def test_counterparty_fields_can_be_set_once_and_never_changed(db, world):
         text("UPDATE transactions SET counterparty_name = 'NAIVAS', counterparty_ref = '12345' WHERE id = :t"),
         {"t": tx},
     )
-    with pytest.raises(IntegrityError, match="already set"):
-        with db.begin_nested():
-            db.execute(text("UPDATE transactions SET counterparty_name = 'OTHER' WHERE id = :t"), {"t": tx})
-    with pytest.raises(IntegrityError, match="already set"):
-        with db.begin_nested():
-            db.execute(text("UPDATE transactions SET counterparty_ref = '99999' WHERE id = :t"), {"t": tx})
+    with pytest.raises(IntegrityError, match="already set"), db.begin_nested():
+        db.execute(text("UPDATE transactions SET counterparty_name = 'OTHER' WHERE id = :t"), {"t": tx})
+    with pytest.raises(IntegrityError, match="already set"), db.begin_nested():
+        db.execute(text("UPDATE transactions SET counterparty_ref = '99999' WHERE id = :t"), {"t": tx})
 
 
 def test_purged_source_message_allows_null_body(db, world):

@@ -53,17 +53,17 @@ def _mpesa_meta(details: str, *, inflow: bool = False) -> tuple[str, str | None,
     pochi_match = re.match(
         r"^(?:Small Business Payment|Customer Payment to Small Business)(?:\s+(?:to|-))?\s+(.+)$",
         clean,
-        re.I,
+        re.IGNORECASE,
     )
     if pochi_match:
-        target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", pochi_match.group(1), flags=re.I).strip()
+        target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", pochi_match.group(1), flags=re.IGNORECASE).strip()
         title = f"Pochi La Biashara · {target}" if target else "Pochi La Biashara"
         return title[:180], (target[:120] or "Pochi La Biashara"), None
 
     for pat, prefix in _TITLE_RULES:
-        m = re.match(pat, clean, re.I)
+        m = re.match(pat, clean, re.IGNORECASE)
         if m:
-            target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", m.group(1), flags=re.I).strip()
+            target = re.sub(r"[\s-]+$|(?:\s+-\s+\d+.*$)|\s+Acc\..*$", "", m.group(1), flags=re.IGNORECASE).strip()
             title = f"{prefix}{target}".strip() if target else clean
             return (title or clean)[:180], (target[:120] or None), None
 
@@ -71,7 +71,7 @@ def _mpesa_meta(details: str, *, inflow: bool = False) -> tuple[str, str | None,
 
 
 def _extract_mobile_number(page1_text: str) -> str | None:
-    m = re.search(r"Mobile\s+Number\s*:?\s*(?:\+?254|0)([17]\d{8})\b", page1_text, re.I)
+    m = re.search(r"Mobile\s+Number\s*:?\s*(?:\+?254|0)([17]\d{8})\b", page1_text, re.IGNORECASE)
     if m:
         return "0" + m.group(1)
     phones = sorted(extract_holder_phones(page1_text))

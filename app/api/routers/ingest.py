@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import Lock
 from uuid import UUID, uuid4
 
@@ -30,7 +30,7 @@ _JOBS_LOCK = Lock()
 
 
 def _prune_old_jobs() -> None:
-    now = datetime.now(timezone.utc).timestamp()
+    now = datetime.now(UTC).timestamp()
     stale = [jid for jid, j in _IMPORT_JOBS.items() if now - j["created_ts"] > 3600]
     for jid in stale:
         _IMPORT_JOBS.pop(jid, None)
@@ -151,7 +151,7 @@ async def import_statement(
             "status": "processing",
             "stage": "Queued on server…",
             "progress": 5,
-            "created_ts": datetime.now(timezone.utc).timestamp(),
+            "created_ts": datetime.now(UTC).timestamp(),
             "result": None,
             "error": None,
         }

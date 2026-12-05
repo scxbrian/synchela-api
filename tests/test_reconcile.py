@@ -1,6 +1,6 @@
 """Tests for retroactive opening balances and balance mismatch detection."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -65,7 +65,7 @@ def _seed_user_and_tx(db, *, provider: str, amount_minor: int, fee_minor: int, r
 
 
 def test_reconcile_infers_opening_and_detects_mismatch(db):
-    t1 = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
     # Spent 500.00 (50000 minor) + 10.00 fee (1000 minor); reported balance after = 449000 (4,490.00 KES).
     # Implied balance before tx = 449000 - (-51000) = 500000 (5,000.00 KES).
     user_id, asset_id, tx1_id, _ = _seed_user_and_tx(

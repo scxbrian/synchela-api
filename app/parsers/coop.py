@@ -9,7 +9,12 @@ from datetime import datetime
 
 from app.core.clock import NAIROBI
 from app.parsers.common import (
-    AMOUNT, mask_phone, month_number, nairobi, to_minor, trailing_digits,
+    AMOUNT,
+    mask_phone,
+    month_number,
+    nairobi,
+    to_minor,
+    trailing_digits,
 )
 from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
 

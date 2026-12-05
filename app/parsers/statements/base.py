@@ -6,8 +6,7 @@ import io
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 import pdfplumber
@@ -78,7 +77,7 @@ def minor(raw: str | None) -> int | None:
     if not s or s in ("-", "--", "0.00", "0"):
         return 0 if s in ("0.00", "0") else None
     try:
-        return abs(int((Decimal(s) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+        return abs(int((Decimal(s) * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)))
     except InvalidOperation:
         return None
 

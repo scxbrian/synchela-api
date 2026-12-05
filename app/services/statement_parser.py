@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -394,17 +395,15 @@ def purge_provider_request(db: Any, request_id: UUID) -> bool:
     if row is None:
         return False
     if row.sample_pdf_path:
-        try:
+        with contextlib.suppress(OSError):
             Path(row.sample_pdf_path).unlink(missing_ok=True)
-        except OSError:
-            pass
     db.execute(
         text(
             "UPDATE provider_requests"
             " SET sample_pdf_path = NULL, status = 'purged', purged_at = :now"
             " WHERE id = :id"
         ),
-        {"now": datetime.now(timezone.utc), "id": request_id},
+        {"now": datetime.now(UTC), "id": request_id},
     )
     return True
 

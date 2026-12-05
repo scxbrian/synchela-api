@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-import re
 from urllib.parse import parse_qs, urlparse
 
 
@@ -29,7 +29,7 @@ def _to_minor(raw: str) -> int | None:
         val = Decimal(raw.replace(",", ""))
         if val <= 0:
             return None
-        return int((val * 100).quantize(Decimal("1")))
+        return int((val * 100).quantize(Decimal(1)))
     except InvalidOperation:
         return None
 

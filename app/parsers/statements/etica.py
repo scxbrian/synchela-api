@@ -40,7 +40,7 @@ def _parse_etica_date(raw: str) -> datetime | None:
 
 
 def _extract_member_no(page1_text: str) -> str | None:
-    m = re.search(r"Account\s+Number\s*:?\s*([A-Z0-9-]{5,24})\b", page1_text, re.I)
+    m = re.search(r"Account\s+Number\s*:?\s*([A-Z0-9-]{5,24})\b", page1_text, re.IGNORECASE)
     return m.group(1) if m else None
 
 
@@ -88,7 +88,7 @@ def parse_etica_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedStat
                 if amt <= 0:
                     continue
                 low_check = narr.lower()
-                is_withdrawal = val_tok.startswith("(") or val_tok.startswith("-") or low_check.startswith(
+                is_withdrawal = val_tok.startswith(("(", "-")) or low_check.startswith(
                     ("withdrawal", "send money", "mpesa fee")
                 )
 

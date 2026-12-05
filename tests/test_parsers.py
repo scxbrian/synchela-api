@@ -1,9 +1,9 @@
 from datetime import UTC, datetime
 
 import pytest
+from sms_fixtures import Case, load_cases
 
 from app.parsers import Ignored, Parsed, Unrecognised, parse_message
-from sms_fixtures import Case, load_cases
 
 CASES = load_cases()
 

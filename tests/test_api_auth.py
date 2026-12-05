@@ -2,13 +2,13 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from sms_fixtures import load_cases
 from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.main import create_app
 from app.services import auth
-from sms_fixtures import load_cases
 
 EMAIL = "brian@example.com"
 PASSWORD = "a perfectly fine passphrase"

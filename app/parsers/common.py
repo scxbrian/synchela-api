@@ -16,7 +16,7 @@ _MONTHS = {
     )
 }
 # Messages that carry a one-time code. They are discarded unseen, never stored.
-_OTP = re.compile(r"^<#>|login code|verification code|one[- ]time (?:pin|password|code)|\botp\b", re.I)
+_OTP = re.compile(r"^<#>|login code|verification code|one[- ]time (?:pin|password|code)|\botp\b", re.IGNORECASE)
 
 
 def normalise(body: str) -> str:

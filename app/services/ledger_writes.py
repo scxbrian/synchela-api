@@ -309,7 +309,7 @@ def create_account(
 
 
 def archive_account(db: Any, user_id: UUID, account_id: UUID) -> dict[str, Any]:
-    acct_id, name, kind, _ = _fetch_account(db, user_id, account_id)
+    acct_id, name, _kind, _ = _fetch_account(db, user_id, account_id)
     if name in _PROTECTED_ACCOUNTS:
         raise LedgerWriteError(f"{name} is a built-in account and cannot be archived.")
 

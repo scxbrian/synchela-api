@@ -1,6 +1,5 @@
 """End-to-end API tests for Step 4: registration, mobile tokens, Nairobi timezone, and ledger routes."""
 
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest

@@ -1,7 +1,7 @@
 """Balance reconciliation: retroactive opening balances, SMS balance anchoring, and mismatch checks."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -129,7 +129,7 @@ def set_account_balance(
     delta_needed = int(target_balance_minor) - current_balance
     if delta_needed == 0:
         return None
-    anchor_at = at or datetime.now(timezone.utc)
+    anchor_at = at or datetime.now(UTC)
     return _post_opening_balance(
         db,
         user_id,

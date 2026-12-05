@@ -1,3 +1,20 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+extend-exclude = [".venv", "migrations/versions"]
+
+[tool.ruff.lint]
+# An explicit set, so a ruff upgrade cannot silently change what CI enforces.
+select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM", "PIE", "FURB", "RUF"]
+# B008: FastAPI's Depends()/File()/Form() in a parameter default is the documented
+# idiom, not a mutable-default bug. 63 of these are false positives here.
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures are shared by importing them across test modules, which deliberately
+# shadows the imported name in each test function's parameter list.
+"tests/*" = ["F811"]

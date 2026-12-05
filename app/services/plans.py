@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import datetime, time, timezone
+from datetime import UTC, datetime, time
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -28,7 +28,7 @@ def get_effective_plan(db: Any, user_id: UUID) -> str:
     ).one_or_none()
     if row is None:
         return "free"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if row.plan_tier == "pro" and (row.plan_expires_at is None or row.plan_expires_at > now):
         return "pro"
     if getattr(row, "trial_ends_at", None) is not None and row.trial_ends_at > now:
@@ -42,7 +42,7 @@ def _clamp_day(year: int, month: int, day: int) -> int:
 
 def billing_cycle_bounds_utc(db: Any, user_id: UUID, now_utc: datetime | None = None) -> tuple[datetime, datetime]:
     """Current billing cycle [start_utc, end_utc) anchored to user's signup day in Africa/Nairobi."""
-    now = (now_utc or datetime.now(timezone.utc)).astimezone(NAIROBI)
+    now = (now_utc or datetime.now(UTC)).astimezone(NAIROBI)
     created_at = db.execute(
         text("SELECT created_at FROM users WHERE id = :u"),
         {"u": user_id},
@@ -70,7 +70,7 @@ def billing_cycle_bounds_utc(db: Any, user_id: UUID, now_utc: datetime | None = 
         time.min,
         tzinfo=NAIROBI,
     )
-    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+    return start_local.astimezone(UTC), end_local.astimezone(UTC)
 
 
 def statement_usage(db: Any, user_id: UUID) -> dict[str, int | bool]:
