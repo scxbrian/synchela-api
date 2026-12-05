@@ -146,4 +146,55 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
             f"Till {p.counterparty_ref}" if p.counterparty_ref else None,
         )
 
+    if p.kind == "equity.card_purchase":
+        if p.currency != "KES":
+            raise NeedsReview("foreign_currency")
+        exp_acct = categorizer.resolve_expense_category(
+            db, user_id, tx_kind=p.kind, counterparty=p.counterparty, counterparty_ref=p.counterparty_ref
+        )
+        entries = [(asset("equity"), -(amount + p.fee_minor)), (exp_acct, amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        return Plan("expense", p.counterparty or "Card payment", tuple(entries))
+
+    if p.kind in {"equity.debited", "equity.withdrawal"}:
+        exp_acct = categorizer.resolve_expense_category(
+            db, user_id, tx_kind=p.kind, counterparty=p.counterparty, counterparty_ref=p.counterparty_ref
+        )
+        entries = [(asset("equity"), -(amount + p.fee_minor)), (exp_acct, amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        title = p.counterparty or ("ATM/Cash withdrawal" if p.kind == "equity.withdrawal" else "Equity debit")
+        return Plan("expense", title, tuple(entries))
+
+    if p.kind == "equity.mpesa_transfer":
+        own = chart.resolve_own_account(db, user_id, p.counterparty, exclude_provider="equity")
+        if own:
+            target_id, target_name = own
+            entries = [(asset("equity"), -(amount + p.fee_minor)), (target_id, amount)]
+            if p.fee_minor:
+                entries.append((category("expense", chart.FEES), p.fee_minor))
+            return Plan("transfer", f"To {target_name}", tuple(entries))
+        exp_acct = categorizer.resolve_expense_category(
+            db, user_id, tx_kind=p.kind, counterparty=p.counterparty, counterparty_ref=p.counterparty_ref
+        )
+        entries = [(asset("equity"), -(amount + p.fee_minor)), (exp_acct, amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        return Plan("expense", p.counterparty or "M-Pesa transfer", tuple(entries))
+
+    if p.kind in {"equity.credited", "equity.deposit_from_mpesa"}:
+        own = chart.resolve_own_account(db, user_id, p.counterparty, exclude_provider="equity")
+        if own:
+            source_id, source_name = own
+            return Plan(
+                "transfer", f"From {source_name}",
+                ((source_id, -amount), (asset("equity"), amount)),
+            )
+        title = f"Received from {p.counterparty}" if p.counterparty else "Equity credit"
+        return Plan(
+            "income", title,
+            ((asset("equity"), amount), (category("income", chart.UNCATEGORISED_INCOME), -amount)),
+        )
+
     raise NeedsReview("no_posting_rule")
