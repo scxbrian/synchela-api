@@ -6,9 +6,6 @@ from datetime import datetime
 from app.parsers.common import AMOUNT, mask_phone, nairobi, to_minor
 from app.parsers.types import Ignored, Parsed, ParseResult, Unrecognised
 
-# Real messages are inconsistent: "Confirmed.You", "PM.New", "Ksh0.00.Amount", and
-# sometimes no "at" before the time. The pieces below are deliberately forgiving about
-# exactly those gaps, and strict about everything that carries meaning.
 _REF = r"^(?P<ref>[A-Z0-9]{10}) [Cc]onfirmed\. ?"
 _DATE = (
     r" on (?P<d>\d{1,2})/(?P<m>\d{1,2})/(?P<y>\d{2}) (?:at )?"
@@ -29,6 +26,33 @@ _AIRTIME = re.compile(_REF + r"You bought " + _AMT + r" of airtime" + _DATE + _B
 _RECEIVED = re.compile(
     _REF + r"You have received " + _AMT + r" from (?P<who>.+?)(?: (?P<phone>[\d*]{9,13}))?"
     + _DATE + _BALANCE
+)
+
+_MSHWARI_TO = re.compile(
+    _REF
+    + _AMT
+    + r" transferred to M-Shwari account"
+    + _DATE
+    + r"\.? ?M-PESA balance is Ksh(?P<bal>"
+    + AMOUNT
+    + r") ?\. ?New M-Shwari saving account balance is Ksh(?P<mshwari_bal>"
+    + AMOUNT
+    + r")\. ?Transaction cost,? Ksh\.?(?P<fee>"
+    + AMOUNT
+    + r")\."
+)
+_MSHWARI_FROM = re.compile(
+    _REF
+    + _AMT
+    + r" transferred from M-Shwari account"
+    + _DATE
+    + r"\.? ?M-Shwari balance is Ksh(?P<mshwari_bal>"
+    + AMOUNT
+    + r") ?\. ?M-PESA balance is Ksh(?P<bal>"
+    + AMOUNT
+    + r") ?\. ?Transaction cost,? Ksh\.?(?P<fee>"
+    + AMOUNT
+    + r")\."
 )
 
 _INSUFFICIENT = re.compile(r"^Insufficient funds in your M-PESA account")
@@ -55,7 +79,10 @@ def parse(text: str, received_at: datetime) -> ParseResult:
     if _INSUFFICIENT.match(text):
         return Ignored("insufficient_funds")
     try:
-        # Order matters: a paybill message would also satisfy the looser person pattern.
+        if m := _MSHWARI_TO.match(text):
+            return _build("mpesa.mshwari_deposit", m, counterparty="M-Shwari")
+        if m := _MSHWARI_FROM.match(text):
+            return _build("mpesa.mshwari_withdrawal", m, counterparty="M-Shwari")
         if m := _PAYBILL.match(text):
             return _build("mpesa.paybill", m, counterparty=m["who"], counterparty_ref=m["acct"])
         if m := _SENT.match(text):
@@ -68,6 +95,6 @@ def parse(text: str, received_at: datetime) -> ParseResult:
         if m := _RECEIVED.match(text):
             phone = mask_phone(m["phone"]) if m["phone"] else None
             return _build("mpesa.received", m, counterparty=m["who"], counterparty_ref=phone)
-    except ValueError:  # an impossible date or amount: refuse to guess
+    except ValueError:
         return Unrecognised("invalid_value")
     return Unrecognised("mpesa_unknown_format")

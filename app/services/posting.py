@@ -10,8 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from app.parsers import Parsed
-from app.services import chart
-from app.services import categorizer
+from app.services import categorizer, chart
 
 
 class NeedsReview(Exception):
@@ -43,11 +42,7 @@ class Plan:
 
 # Counterparties that are the user's OWN money, not another person. Extend as new
 # message shapes are seen (the M-Pesa side of an Etica withdrawal is not known yet).
-OWN_FUNDS = {"ziidi": "ziidi"}
-
-_SPENDING = {"mpesa.sent", "mpesa.paybill", "mpesa.till", "mpesa.airtime"}
-_RECEIVING_IN_MPESA = {"mpesa.received", "coop.mpesa_received_notice"}
-
+OWN_FUNDS = {"ziidi": "ziidi", "mshwari": "mshwari"}
 
 _SPENDING = {"mpesa.sent", "mpesa.paybill", "mpesa.till", "mpesa.airtime"}
 _RECEIVING_IN_MPESA = {"mpesa.received", "coop.mpesa_received_notice"}
@@ -115,7 +110,18 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
             "income", f"Received from {p.counterparty}",
             ((asset("mpesa"), amount), (category("income", chart.UNCATEGORISED_INCOME), -amount)),
         )
-    
+
+    if p.kind == "mpesa.mshwari_deposit":
+        entries = [(asset("mpesa"), -(amount + p.fee_minor)), (asset("mshwari"), amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        return Plan("transfer", "To M-Shwari", tuple(entries))
+    if p.kind == "mpesa.mshwari_withdrawal":
+        entries = [(asset("mshwari"), -(amount + p.fee_minor)), (asset("mpesa"), amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        return Plan("transfer", "From M-Shwari", tuple(entries))
+
     if p.kind == "ziidi.invested":
         return Plan("transfer", "Invested in Ziidi", ((asset("mpesa"), -amount), (asset("ziidi"), amount)))
     if p.kind == "ziidi.withdrawn":
