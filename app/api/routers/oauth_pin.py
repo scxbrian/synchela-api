@@ -8,10 +8,11 @@ import hmac
 import json
 import secrets
 import time
-from urllib.parse import urlencode, urlparse
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.parse import urlencode
+from urllib.request import Request as UrlRequest
+from urllib.request import urlopen
 
-from fastapi import APIRouter, Depends, Form, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -221,7 +222,7 @@ async def oauth_callback(
         s = get_settings()
         redirect_uri = s.google_redirect_uri or _default_redirect_uri(request, "google")
         info = _exchange_google_code(code, redirect_uri)
-        if info.get("email_verified") is False:
+        if not info.get("email_verified"):
             raise Unauthorized("Google account email is not verified.")
         sub = str(info.get("sub") or "")
         email = info.get("email")

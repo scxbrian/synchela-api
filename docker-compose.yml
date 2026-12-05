@@ -31,6 +31,18 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       APP_ORIGINS: ${APP_ORIGINS:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      # Signs the OAuth state parameter. Without it the app falls back to a hash of
+      # DATABASE_URL, so set it explicitly before enabling any OAuth provider.
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      # Where to send the browser after a successful OAuth sign-in. Empty redirects to
+      # "/", which this API does not serve.
+      FRONTEND_URL: ${FRONTEND_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # Set this explicitly: uvicorn runs without --proxy-headers, so the value the app
+      # would derive from the request is http:// and the wrong host behind the proxy,
+      # which Google rejects as a redirect_uri mismatch.
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
     ports:
       # Loopback only: Tailscale Funnel is the only way in from outside.
       - "127.0.0.1:8001:8000"
