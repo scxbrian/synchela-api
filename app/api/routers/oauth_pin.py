@@ -154,7 +154,6 @@ def oauth_start(provider: str, request: Request, response: Response) -> Redirect
                 "scope": "openid email profile",
                 "state": state,
                 "access_type": "online",
-                "prompt": "select_account",
             }
         )
     else:
