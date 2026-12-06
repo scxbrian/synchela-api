@@ -94,7 +94,11 @@ def transactions(
         or granularity == "all"
         or bool((q and q.strip()) or (category and category.strip()))
     )
-    period = None if effective_all_time else _resolve_ledger_period(granularity, anchor, month if granularity == "month" else None)
+    period = (
+        None
+        if effective_all_time
+        else _resolve_ledger_period(granularity, anchor, month if granularity == "month" else None)
+    )
 
     rows, total = ledger_view.list_transactions(
         db,
@@ -132,6 +136,7 @@ def transactions(
         "transactions": rows,
     }
 
+
 @router.get("/insights")
 def insights(
     granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
@@ -151,15 +156,20 @@ def insights(
 
     ov = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
     is_all = granularity == "all"
-    period = None if is_all else Period(
-        parse_iso_date(ov["period"]["from"]),
-        parse_iso_date(ov["period"]["to"]),
+    period = (
+        None
+        if is_all
+        else Period(
+            parse_iso_date(ov["period"]["from"]),
+            parse_iso_date(ov["period"]["to"]),
+        )
     )
     breakdown = ledger_view.get_insights_breakdown(db, user.id, period, all_time=is_all)
     return {
         "overview": ov,
         **breakdown,
     }
+
 
 @router.get("/reconcile")
 def reconciliation_status(
