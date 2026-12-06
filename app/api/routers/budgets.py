@@ -1,4 +1,3 @@
-from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -42,44 +41,48 @@ def list_budgets(
     period = whole_month(year, mon)
     month_str = f"{year:04d}-{mon:02d}"
 
-    rows = db.execute(
-        text(
-            """
-            SELECT
-                la.id AS category_id,
-                la.name AS category_name,
-                la.kind AS category_kind,
-                cb.id AS budget_id,
-                cb.limit_minor,
-                COALESCE(sp.spent_minor, 0)::bigint AS spent_minor
-            FROM ledger_accounts la
-            LEFT JOIN category_budgets cb
-                ON cb.ledger_account_id = la.id
-               AND cb.user_id = :user_id
-               AND cb.period = 'monthly'
-            LEFT JOIN (
+    rows = (
+        db.execute(
+            text(
+                """
                 SELECT
-                    e.ledger_account_id,
-                    COALESCE(SUM(ABS(e.amount_minor)), 0)::bigint AS spent_minor
-                FROM entries e
-                JOIN transactions t ON t.id = e.transaction_id
-                WHERE t.user_id = :user_id
-                  AND t.kind = 'expense'
-                  AND t.occurred_on >= :start_date
-                  AND t.occurred_on <= :end_date
-                GROUP BY e.ledger_account_id
-            ) sp ON sp.ledger_account_id = la.id
-            WHERE la.user_id = :user_id
-              AND la.kind = 'expense'
-            ORDER BY cb.limit_minor DESC NULLS LAST, la.name ASC
-            """
-        ),
-        {
-            "user_id": str(user.id),
-            "start_date": period.start,
-            "end_date": period.end,
-        },
-    ).mappings().all()
+                    la.id AS category_id,
+                    la.name AS category_name,
+                    la.kind AS category_kind,
+                    cb.id AS budget_id,
+                    cb.limit_minor,
+                    COALESCE(sp.spent_minor, 0)::bigint AS spent_minor
+                FROM ledger_accounts la
+                LEFT JOIN category_budgets cb
+                    ON cb.ledger_account_id = la.id
+                   AND cb.user_id = :user_id
+                   AND cb.period = 'monthly'
+                LEFT JOIN (
+                    SELECT
+                        e.ledger_account_id,
+                        COALESCE(SUM(ABS(e.amount_minor)), 0)::bigint AS spent_minor
+                    FROM entries e
+                    JOIN transactions t ON t.id = e.transaction_id
+                    WHERE t.user_id = :user_id
+                      AND t.kind = 'expense'
+                      AND t.occurred_on >= :start_date
+                      AND t.occurred_on <= :end_date
+                    GROUP BY e.ledger_account_id
+                ) sp ON sp.ledger_account_id = la.id
+                WHERE la.user_id = :user_id
+                  AND la.kind = 'expense'
+                ORDER BY cb.limit_minor DESC NULLS LAST, la.name ASC
+                """
+            ),
+            {
+                "user_id": str(user.id),
+                "start_date": period.start,
+                "end_date": period.end,
+            },
+        )
+        .mappings()
+        .all()
+    )
 
     items = []
     total_budget_minor = 0
@@ -141,16 +144,20 @@ def upsert_budget(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    cat = db.execute(
-        text(
-            """
-            SELECT id, name, kind
-            FROM ledger_accounts
-            WHERE id = :category_id AND user_id = :user_id
-            """
-        ),
-        {"category_id": str(category_id), "user_id": str(user.id)},
-    ).mappings().first()
+    cat = (
+        db.execute(
+            text(
+                """
+                SELECT id, name, kind
+                FROM ledger_accounts
+                WHERE id = :category_id AND user_id = :user_id
+                """
+            ),
+            {"category_id": str(category_id), "user_id": str(user.id)},
+        )
+        .mappings()
+        .first()
+    )
 
     if not cat:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found.")
@@ -160,24 +167,28 @@ def upsert_budget(
             detail="Budgets can only be set on expense categories.",
         )
 
-    row = db.execute(
-        text(
-            """
-            INSERT INTO category_budgets (user_id, ledger_account_id, limit_minor, period)
-            VALUES (:user_id, :category_id, :limit_minor, 'monthly')
-            ON CONFLICT (user_id, ledger_account_id, period)
-            DO UPDATE SET
-                limit_minor = EXCLUDED.limit_minor,
-                updated_at = now()
-            RETURNING id, ledger_account_id, limit_minor, period, updated_at
-            """
-        ),
-        {
-            "user_id": str(user.id),
-            "category_id": str(category_id),
-            "limit_minor": payload.limit_minor,
-        },
-    ).mappings().first()
+    row = (
+        db.execute(
+            text(
+                """
+                INSERT INTO category_budgets (user_id, ledger_account_id, limit_minor, period)
+                VALUES (:user_id, :category_id, :limit_minor, 'monthly')
+                ON CONFLICT (user_id, ledger_account_id, period)
+                DO UPDATE SET
+                    limit_minor = EXCLUDED.limit_minor,
+                    updated_at = now()
+                RETURNING id, ledger_account_id, limit_minor, period, updated_at
+                """
+            ),
+            {
+                "user_id": str(user.id),
+                "category_id": str(category_id),
+                "limit_minor": payload.limit_minor,
+            },
+        )
+        .mappings()
+        .first()
+    )
 
     db.commit()
     return {
@@ -195,18 +206,22 @@ def delete_budget(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    deleted = db.execute(
-        text(
-            """
-            DELETE FROM category_budgets
-            WHERE user_id = :user_id
-              AND ledger_account_id = :category_id
-              AND period = 'monthly'
-            RETURNING id
-            """
-        ),
-        {"user_id": str(user.id), "category_id": str(category_id)},
-    ).mappings().first()
+    deleted = (
+        db.execute(
+            text(
+                """
+                DELETE FROM category_budgets
+                WHERE user_id = :user_id
+                  AND ledger_account_id = :category_id
+                  AND period = 'monthly'
+                RETURNING id
+                """
+            ),
+            {"user_id": str(user.id), "category_id": str(category_id)},
+        )
+        .mappings()
+        .first()
+    )
 
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Budget not found.")

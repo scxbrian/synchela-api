@@ -212,12 +212,8 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
                 (t.strip() for t in tokens if re.fullmatch(r"[A-Z0-9]{8,16}", t.strip())),
                 "",
             )
-            ref = (
-                ref_tok
-                if ref_tok
-                else "EQ-"
-                + hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
-            )
+            digest = hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+            ref = ref_tok or f"EQ-{digest}"
 
             kind, target_prov = _classify_equity_row(narr, inflow, holder_phones)
 
