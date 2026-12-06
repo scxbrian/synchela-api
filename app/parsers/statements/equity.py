@@ -21,8 +21,13 @@ from app.parsers.statements.base import (
     open_pdf,
 )
 
-_DMY_DATE_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$")
-_NAMED_DATE_RE = re.compile(r"^(\d{1,2})[-/\s]([A-Za-z]{3,9})[-/\s](\d{2,4})$")
+# A date cell may carry a posting time ("01/03/2026 10:18"), so the time is stripped before
+# matching rather than being allowed to fail the whole row.
+_TIME_SUFFIX_RE = re.compile(r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp]\.?[Mm]\.?)?$")
+_DMY_DATE_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$")
+_YMD_DATE_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
+_NAMED_DATE_RE = re.compile(r"^(\d{1,2})[-/.\s]([A-Za-z]{3,9})[-/.\s](\d{2,4})$")
+_NAMED_FIRST_DATE_RE = re.compile(r"^([A-Za-z]{3,9})[-/.\s](\d{1,2}),?[-/.\s](\d{2,4})$")
 _EMBEDDED_DATE_RE = re.compile(
     r"(?:^|\n)\s*\d{1,2}[-/\s](?:[A-Za-z]{3,9}|\d{1,2})[-/\s]\d{2,4}\s*(?:\n|$)"
 )
@@ -36,34 +41,70 @@ _SKIP_LABELS = (
     "carried forward",
     "do you need foreign exchange",
 )
+_NARRATION_KEYS = ("particulars", "narration", "details", "description", "transaction detail")
+_DR_CR_CELL_RE = re.compile(r"^(?:dr|cr)\.?$", re.IGNORECASE)
+
+# Words that appear between slashes in Equity narrations and are NOT transaction
+# references. Without this, 'MPESAC2B/0712345678/...' makes every M-Pesa transfer in a
+# statement share the reference 'MPESAC2B', and all but the first are dropped as duplicates.
+_NOT_A_REFERENCE = {
+    "MPESAC2B",
+    "MPESAB2C",
+    "TRANSFER",
+    "DEPOSIT",
+    "WITHDRAWAL",
+    "PAYMENT",
+    "REVERSAL",
+    "INTEREST",
+    "CHARGES",
+    "EQUITEL",
+    "AIRTIME",
+    "SALARY",
+    "STANDING",
+    "CHEQUE",
+    "MOBILE",
+    "BANKING",
+    "INWARD",
+    "OUTWARD",
+}
 
 
 def _parse_equity_date(raw: str) -> datetime | None:
     cleaned = " ".join(raw.split()).strip()
+    cleaned = _TIME_SUFFIX_RE.sub("", cleaned).strip()
 
-    m_dmy = _DMY_DATE_RE.match(cleaned)
-    if m_dmy:
-        d_s, m_s, y_s = m_dmy.groups()
-        day, mon = int(d_s), int(m_s)
-        year = int(y_s) + (2000 if len(y_s) == 2 else 0)
-        if 1 <= mon <= 12:
-            try:
-                return datetime(year, mon, day, 12, 0, tzinfo=NAIROBI)
-            except ValueError:
-                return None
+    def build(year: int, mon: int, day: int) -> datetime | None:
+        if not 1 <= mon <= 12:
+            return None
+        try:
+            return datetime(year, mon, day, 12, 0, tzinfo=NAIROBI)
+        except ValueError:
+            return None
+
+    m = _YMD_DATE_RE.match(cleaned)
+    if m:
+        y_s, m_s, d_s = m.groups()
+        return build(int(y_s), int(m_s), int(d_s))
+
+    m = _DMY_DATE_RE.match(cleaned)
+    if m:
+        d_s, m_s, y_s = m.groups()
+        return build(int(y_s) + (2000 if len(y_s) == 2 else 0), int(m_s), int(d_s))
+
+    m = _NAMED_DATE_RE.match(cleaned)
+    if m:
+        d_s, mon_s, y_s = m.groups()
+        mon = MONTHS.get(mon_s.lower())
+        if mon:
+            return build(int(y_s) + (2000 if len(y_s) == 2 else 0), mon, int(d_s))
         return None
 
-    m_named = _NAMED_DATE_RE.match(cleaned)
-    if m_named:
-        d_s, mon_s, y_s = m_named.groups()
-        day = int(d_s)
+    m = _NAMED_FIRST_DATE_RE.match(cleaned)
+    if m:
+        mon_s, d_s, y_s = m.groups()
         mon = MONTHS.get(mon_s.lower())
-        year = int(y_s) + (2000 if len(y_s) == 2 else 0)
-        if mon and 1 <= mon <= 12:
-            try:
-                return datetime(year, mon, day, 12, 0, tzinfo=NAIROBI)
-            except ValueError:
-                return None
+        if mon:
+            return build(int(y_s) + (2000 if len(y_s) == 2 else 0), mon, int(d_s))
     return None
 
 
@@ -72,7 +113,7 @@ def _parse_equity_balance(raw: str | None) -> int | None:
     if not raw:
         return None
     cleaned = " ".join(raw.split()).strip()
-    is_dr = bool(re.search(r"\bdr\b", cleaned, re.IGNORECASE))
+    is_dr = bool(re.search(r"\bdr\b|\bdr\.|\d\s*dr$", cleaned, re.IGNORECASE))
     num_match = re.search(r"\(?[+-]?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\)?", cleaned)
     if not num_match:
         return None
@@ -86,6 +127,25 @@ def _parse_equity_balance(raw: str | None) -> int | None:
     return -val if is_neg else val
 
 
+def _signed_amount(raw: str | None) -> tuple[int, bool] | None:
+    """A single Amount column: '2,340.00 Dr' -> (234000, outflow). None when unreadable.
+
+    Returns (absolute minor units, is_inflow). An unsigned value yields None for the
+    direction's sake, so the caller can fall back to the balance movement.
+    """
+    if not raw or not raw.strip():
+        return None
+    signed = _parse_equity_balance(raw)
+    if signed is None or signed == 0:
+        return None
+    has_marker = bool(re.search(r"\bdr\b|\bcr\b|\bdr\.|\bcr\.", raw, re.IGNORECASE)) or bool(
+        re.search(r"^\s*[-+(]|\)\s*$", raw)
+    )
+    if not has_marker:
+        return None
+    return abs(signed), signed > 0
+
+
 def _extract_account_no(page1_text: str) -> str | None:
     patterns = (
         r"A/C\s*No\.?\s*:?\s*(\d{8,16})\b",
@@ -96,6 +156,51 @@ def _extract_account_no(page1_text: str) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+def _is_tx_header(low_cells: list[str]) -> bool:
+    return any(any(k in c for k in _NARRATION_KEYS) for c in low_cells) and any(
+        "balance" in c for c in low_cells
+    )
+
+
+def _pick_tables(pdf) -> list[list[list[str]]]:
+    """The first extraction strategy that finds a real transaction header wins.
+
+    Equity PDFs come both fully ruled and borderless, and a ruled page can also yield
+    junk grid tables, so a strategy that produced *some* table is not good enough.
+    """
+    fallback: list[list[list[str]]] = []
+    for vertical, horizontal in (("lines", "lines"), ("text", "lines"), ("text", "text")):
+        tables = extract_tables_all_pages(pdf, vertical_strategy=vertical, horizontal_strategy=horizontal)
+        if not tables:
+            continue
+        if any(_is_tx_header([" ".join(c.lower().split()) for c in row]) for tbl in tables for row in tbl):
+            return tables
+        if not fallback:
+            fallback = tables
+    return fallback
+
+
+def _cell(cells: list[str], idx: int | None) -> str:
+    if idx is None or idx >= len(cells):
+        return ""
+    return cells[idx]
+
+
+def _cell_with_marker(cells: list[str], idx: int | None) -> str:
+    """The cell, plus a following bare 'Cr'/'Dr' that the table split into its own column.
+
+    Without this an overdrawn 'Dr' balance reads as a positive number and the importer's
+    opening anchor is written with the wrong sign.
+    """
+    value = _cell(cells, idx)
+    if not value or idx is None:
+        return value
+    nxt = _cell(cells, idx + 1)
+    if nxt and _DR_CR_CELL_RE.match(nxt.strip()):
+        return f"{value} {nxt.strip()}"
+    return value
 
 
 def _classify_equity_row(narr: str, inflow: bool, holder_phones: set[str]) -> tuple[str, str | None]:
@@ -114,6 +219,32 @@ def _classify_equity_row(narr: str, inflow: bool, holder_phones: set[str]) -> tu
     return ("income" if inflow else "expense"), None
 
 
+def _reference(narr: str, occ: datetime, amt: int, bal: int | None, idx: int, used: set[str]) -> str:
+    """A reference that is unique within the statement and stable across re-imports.
+
+    Equity has no per-row transaction id; the only candidate is a token embedded in the
+    narration, and one token is routinely shared by a transaction and its own charge row.
+    The first row to claim a token keeps it; anything else gets a deterministic digest, so
+    no row is ever silently swallowed as a duplicate of another.
+    """
+    digest = hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
+    candidate = ""
+    for token in (t.strip() for t in narr.split("/")):
+        if not re.fullmatch(r"[A-Z0-9]{8,16}", token) or token in _NOT_A_REFERENCE:
+            continue
+        if re.fullmatch(r"(?:254|0)[17]\d{8}", token):
+            continue  # a phone number, shared by every row that pays the same person
+        digits = sum(c.isdigit() for c in token)
+        letters = sum(c.isalpha() for c in token)
+        # A real reference is mostly digits, or an M-Pesa-style 10-character receipt code.
+        if digits >= 4 or (len(token) == 10 and digits >= 2 and letters >= 2):
+            candidate = token
+            break
+    if candidate and candidate not in used:
+        return candidate
+    return f"EQ-{digest}"
+
+
 def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedStatement:
     with open_pdf(pdf_bytes, password) as pdf:
         page1_text = pdf.pages[0].extract_text() or ""
@@ -121,27 +252,16 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             raise StatementParseError("No extractable text found in Equity Bank PDF.")
         account_id = _extract_account_no(page1_text)
         holder_phones = extract_holder_phones(page1_text)
-
-        tables = extract_tables_all_pages(pdf, vertical_strategy="lines", horizontal_strategy="lines")
-        has_tx_header = any(
-            any(
-                any(k in c.lower() for k in ("particulars", "narration", "details", "description"))
-                for c in row
-            )
-            and any("balance" in c.lower() for r in tbl for c in r)
-            for tbl in tables
-            for row in tbl
-        )
-        if not has_tx_header:
-            tables = extract_tables_all_pages(pdf, vertical_strategy="text", horizontal_strategy="lines")
-        if not tables:
-            tables = extract_tables_all_pages(pdf, vertical_strategy="text", horizontal_strategy="text")
+        tables = _pick_tables(pdf)
 
     rows: list[StatementRow] = []
+    used_refs: set[str] = set()
     idx = 0
 
     for tbl in tables:
         col_map: dict[str, int] = {}
+        prev_bal: int | None = None
+
         for cells in tbl:
             low_cells = [" ".join(c.lower().split()) for c in cells]
             joined_low = " ".join(low_cells)
@@ -149,10 +269,7 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             if any(lbl in joined_low for lbl in _SKIP_LABELS):
                 continue
 
-            if any(
-                any(k in c for k in ("particulars", "narration", "details", "description"))
-                for c in low_cells
-            ) and any("balance" in c for c in low_cells):
+            if _is_tx_header(low_cells):
                 col_map = {}
                 for i, h in enumerate(low_cells):
                     if ("tran" in h and "date" in h) or ("posting" in h and "date" in h) or (
@@ -161,7 +278,7 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
                         col_map["date"] = i
                     elif "value" in h and "date" in h:
                         col_map["val_date"] = i
-                    elif any(k in h for k in ("particulars", "narration", "details", "description")):
+                    elif any(k in h for k in _NARRATION_KEYS):
                         col_map["narr"] = i
                     elif any(k in h for k in ("money out", "debit", "withdraw")):
                         col_map["debit"] = i
@@ -169,6 +286,8 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
                         col_map["credit"] = i
                     elif "balance" in h:
                         col_map["balance"] = i
+                    elif "amount" in h:
+                        col_map["amount"] = i
                 continue
 
             date_idx = col_map.get("date", 0)
@@ -178,19 +297,19 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             if occ is None:
                 continue
 
+            amount_cell = ""
             if col_map:
-                raw_narr = cells[col_map["narr"]] if col_map.get("narr", 99) < len(cells) else ""
-                debit = minor(cells[col_map["debit"]]) if col_map.get("debit", 99) < len(cells) else 0
-                credit = minor(cells[col_map["credit"]]) if col_map.get("credit", 99) < len(cells) else 0
-                bal = _parse_equity_balance(
-                    cells[col_map["balance"]] if col_map.get("balance", 99) < len(cells) else None
-                )
+                raw_narr = _cell(cells, col_map.get("narr"))
+                debit = minor(_cell(cells, col_map.get("debit"))) or 0
+                credit = minor(_cell(cells, col_map.get("credit"))) or 0
+                amount_cell = _cell_with_marker(cells, col_map.get("amount"))
+                bal = _parse_equity_balance(_cell_with_marker(cells, col_map.get("balance")))
             elif len(cells) >= 6:
                 # Statement of Account 6-col layout: [Date, Value, Particulars, Money Out, Money In, Balance]
                 raw_narr = cells[2]
                 debit = minor(cells[3]) or 0
                 credit = minor(cells[4]) or 0
-                bal = _parse_equity_balance(cells[5])
+                bal = _parse_equity_balance(_cell_with_marker(cells, 5))
             else:
                 continue
 
@@ -199,22 +318,33 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             if not narr or any(lbl in narr.lower() for lbl in _SKIP_LABELS):
                 continue
 
-            if (credit or 0) > 0 and (debit or 0) == 0:
-                inflow, amt = True, credit or 0
-            elif (debit or 0) > 0:
-                inflow, amt = False, debit or 0
+            # Advance the running balance before any `continue`, so that a row this parser
+            # skips still gives the next row something to compare against.
+            bal_before = prev_bal
+            if bal is not None:
+                prev_bal = bal
+
+            if credit > 0 and debit == 0:
+                inflow, amt = True, credit
+            elif debit > 0:
+                inflow, amt = False, debit
             else:
+                # One signed 'Amount' column (Dr/Cr, a leading sign, or brackets). When the
+                # value carries no direction at all, the balance movement decides.
+                signed = _signed_amount(amount_cell)
+                if signed is not None:
+                    amt, inflow = signed
+                else:
+                    amt = minor(amount_cell) or 0
+                    if not amt or bal is None or bal_before is None:
+                        continue
+                    inflow = bal > bal_before
+
+            if amt <= 0:
                 continue
 
-            # Extract embedded /TOKEN/ or /CODE/ segments (e.g. /CASH/628711977806/... or /REV/...)
-            tokens = [tok for tok in narr.split("/") if tok.strip()]
-            ref_tok = next(
-                (t.strip() for t in tokens if re.fullmatch(r"[A-Z0-9]{8,16}", t.strip())),
-                "",
-            )
-            digest = hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
-            ref = ref_tok or f"EQ-{digest}"
-
+            ref = _reference(narr, occ, amt, bal, idx, used_refs)
+            used_refs.add(ref)
             kind, target_prov = _classify_equity_row(narr, inflow, holder_phones)
 
             rows.append(

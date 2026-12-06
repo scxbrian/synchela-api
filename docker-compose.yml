@@ -43,6 +43,11 @@ services:
       # would derive from the request is http:// and the wrong host behind the proxy,
       # which Google rejects as a redirect_uri mismatch.
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      # Sample PDFs attached to "add my institution" requests. The code's default is /tmp,
+      # which a container restart throws away, so point it at a real volume.
+      PROVIDER_REQUESTS_DIR: /data/provider_requests
+    volumes:
+      - finance_provider_requests:/data/provider_requests
     ports:
       # Loopback only: Tailscale Funnel is the only way in from outside.
       - "127.0.0.1:8001:8000"
@@ -55,3 +60,5 @@ services:
 volumes:
   finance_pgdata:
     name: synchela_pgdata
+  finance_provider_requests:
+    name: synchela_provider_requests

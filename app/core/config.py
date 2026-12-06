@@ -1,5 +1,6 @@
 """Settings, read once from environment variables (or a local .env file)."""
 
+import os
 from functools import lru_cache
 from typing import Literal
 
@@ -12,7 +13,9 @@ def _split(value: str) -> list[str]:
 
 class Settings(BaseSettings):
     # extra="ignore": the shared .env also holds POSTGRES_* values for Docker Compose.
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # ENV_FILE lets the tests opt out of .env entirely: otherwise whatever the developer
+    # (or CI, which copies .env.example) happens to have set there leaks into every test.
+    model_config = SettingsConfigDict(env_file=os.environ.get("ENV_FILE", ".env"), extra="ignore")
 
     app_env: Literal["development", "production"] = "development"
     database_url: str  # required; the app refuses to start without it

@@ -25,8 +25,15 @@ def test_newest_first_and_the_total_counts_everything_matching(db, ledger):
 
 def test_a_month_only_shows_its_own_days(db, ledger):
     rows, total = list_transactions(db, ledger["user"], OCT)
-    assert total == 5
+    assert total == 4  # the four October entries; the 1 Oct opening balance is not an activity
     assert "Later this month" not in titles(rows) and "Top up M-Pesa" not in titles(rows)
+
+
+def test_opening_balances_are_not_listed_as_activity(db, ledger):
+    """An opening anchor is bookkeeping, not something the user did; it still counts in balances."""
+    rows, _ = list_transactions(db, ledger["user"], OCT)
+    assert all(r["kind"] != "opening" for r in rows)
+    assert "Ziidi opening balance" not in titles(rows)
 
 
 def test_pages_do_not_overlap_and_together_are_everything(db, ledger):

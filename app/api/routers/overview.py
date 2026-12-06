@@ -1,182 +1,209 @@
-"""Everything the Home screen shows, computed in one pass (see docs/api-contract.md)."""
-
-from datetime import date
-from typing import Any
+from datetime import date, timedelta
 from uuid import UUID
 
-from sqlalchemy import text
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-from app.services import chart
-from app.services.ledger_view import list_transactions
-from app.services.periods import Period, parse_month, periods_for_granularity
+from app.api.deps import current_user
+from app.core.clock import today_nairobi
+from app.core.db import get_db
+from app.services import chart, ledger_view, reconcile
+from app.services.auth import AuthUser
+from app.services.overview import build_overview
+from app.services.periods import (
+    DATE_PATTERN,
+    GRANULARITY_PATTERN,
+    MONTH_PATTERN,
+    Period,
+    parse_iso_date,
+    parse_month,
+    whole_month,
+)
 
-# Contract "type" values. Money market funds are savings products from the user's point of view.
-ACCOUNT_TYPES = {"mpesa": "mpesa", "bank": "bank", "cash": "cash", "savings": "savings", "mmf": "savings"}
-SAVINGS_SUBTYPES = {"mmf", "savings"}
-
-
-def _flows(db: Any, user_id: UUID, period: Period) -> dict[str, int]:
-    """Income, expenses, net savings movement, and fees in a period (excluding opening anchors and pass-throughs)."""
-    rows = db.execute(
-        text(
-            "SELECT a.kind, sum(e.amount_minor) FROM entries e"
-            " JOIN transactions t ON t.id = e.transaction_id"
-            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-            " WHERE e.user_id = :u AND a.kind IN ('income', 'expense')"
-            "   AND NOT t.exclude_from_totals"
-            "   AND t.occurred_on BETWEEN :start AND :end GROUP BY a.kind"
-        ),
-        {"u": user_id, "start": period.start, "end": period.end},
-    ).all()
-    totals = {kind: int(total) for kind, total in rows}
-    income = -totals.get("income", 0)
-    expenses = totals.get("expense", 0)
-
-    mmf_net = db.execute(
-        text(
-            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
-            " JOIN transactions t ON t.id = e.transaction_id"
-            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-            " WHERE e.user_id = :u AND a.kind = 'asset'"
-            "   AND lower(COALESCE(a.subtype, '')) IN ('mmf', 'savings')"
-            "   AND t.kind <> 'opening'"
-            "   AND NOT t.exclude_from_totals"
-            "   AND t.occurred_on BETWEEN :start AND :end"
-        ),
-        {"u": user_id, "start": period.start, "end": period.end},
-    ).scalar_one()
-
-    explicit_savings_net = db.execute(
-        text(
-            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
-            " JOIN transactions t ON t.id = e.transaction_id"
-            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-            " WHERE e.user_id = :u AND t.kind = 'savings'"
-            "   AND a.kind = 'asset'"
-            "   AND lower(COALESCE(a.subtype, '')) NOT IN ('mmf', 'savings')"
-            "   AND NOT t.exclude_from_totals"
-            "   AND t.occurred_on BETWEEN :start AND :end"
-        ),
-        {"u": user_id, "start": period.start, "end": period.end},
-    ).scalar_one()
-
-    fees_total = db.execute(
-        text(
-            "SELECT COALESCE(sum(e.amount_minor), 0) FROM entries e"
-            " JOIN transactions t ON t.id = e.transaction_id"
-            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-            " WHERE e.user_id = :u AND a.kind = 'expense'"
-            "   AND a.name = :fees_name"
-            "   AND NOT t.exclude_from_totals"
-            "   AND t.occurred_on BETWEEN :start AND :end"
-        ),
-        {"u": user_id, "fees_name": chart.FEES, "start": period.start, "end": period.end},
-    ).scalar_one()
-
-    saved = int(mmf_net or 0) + int(explicit_savings_net or 0)
-    return {
-        "income_minor": income,
-        "expenses_minor": expenses,
-        "saved_minor": saved,
-        "fees_minor": int(fees_total or 0),
-    }
+router = APIRouter(tags=["read"])
 
 
-def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int]:
-    """Balances as of the end of `today` (Nairobi).
-    Returns (shown_accounts, liquid_total_minor, saved_total_minor).
-    """
-    rows = db.execute(
-        text(
-            "SELECT a.id, a.name, a.subtype, a.kind, a.archived_at IS NOT NULL AS archived,"
-            "       COALESCE(sum(e.amount_minor) FILTER (WHERE t.occurred_on <= :today), 0) AS balance"
-            " FROM ledger_accounts a"
-            " LEFT JOIN entries e ON e.ledger_account_id = a.id"
-            " LEFT JOIN transactions t ON t.id = e.transaction_id"
-            " WHERE a.user_id = :u AND a.kind IN ('asset', 'liability') GROUP BY a.id"
-        ),
-        {"u": user_id, "today": today},
-    ).all()
-
-    liquid_total = 0
-    saved_total = 0
-    for r in rows:
-        bal = int(r.balance)
-        sub = (r.subtype or "").lower()
-        if r.kind == "liability":
-            liquid_total -= abs(bal)
-        elif r.kind == "asset":
-            if sub in SAVINGS_SUBTYPES:
-                saved_total += bal
-            else:
-                liquid_total += bal
-
-    shown = sorted(
-        (
-            {
-                "id": str(r.id),
-                "name": r.name,
-                "type": "liability" if r.kind == "liability" else ACCOUNT_TYPES.get((r.subtype or "").lower(), "other"),
-                "balance_minor": int(r.balance),
-            }
-            for r in rows
-            if not r.archived
-        ),
-        key=lambda a: (-a["balance_minor"], a["name"]),
-    )
-    return shown, liquid_total, saved_total
+def _month(month: str | None) -> tuple[str, date]:
+    today = today_nairobi()
+    return month or today.strftime("%Y-%m"), today
 
 
-def build_overview(
-    db: Any,
-    user_id: UUID,
-    month_or_today: str | date,
-    today_or_anchor: date | None = None,
-    *,
-    granularity: str = "month",
-    anchor: date | None = None,
-    recent: int = 5,
+def _resolve_ledger_period(
+    granularity: str,
+    anchor: date,
+    month: str | None,
+) -> Period:
+    if granularity == "day":
+        return Period(anchor, anchor)
+    if granularity == "week":
+        week_start = anchor - timedelta(days=anchor.weekday())
+        return Period(week_start, week_start + timedelta(days=6))
+    if granularity == "year":
+        return Period(date(anchor.year, 1, 1), date(anchor.year, 12, 31))
+    if month:
+        return whole_month(*parse_month(month))
+    return whole_month(anchor.year, anchor.month)
+
+
+@router.get("/overview")
+def overview(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
 ) -> dict:
-    if isinstance(month_or_today, str):
-        resolved_today = today_or_anchor or anchor or date.today()
-        y, m = parse_month(month_or_today)
-        resolved_anchor = anchor or date(y, m, 1)
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
     else:
-        resolved_today = month_or_today
-        resolved_anchor = anchor or today_or_anchor or resolved_today
+        anchor = today
+    return build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
 
-    earliest: date | None = None
-    if granularity == "all":
-        earliest = db.execute(
-            text("SELECT MIN(occurred_on) FROM transactions WHERE user_id = :u AND kind <> 'opening'"),
-            {"u": user_id},
-        ).scalar_one_or_none()
 
-    current, previous = periods_for_granularity(granularity, resolved_anchor, resolved_today, earliest=earliest)
-    accounts, total_balance, total_saved = _accounts(db, user_id, resolved_today)
+@router.get("/transactions")
+def transactions(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    all_time: bool = Query(False),
+    kind: str | None = Query(None, pattern="^(income|expense|transfer|opening|adjustment)$"),
+    account: UUID | None = None,
+    category: str | None = Query(None, max_length=100),
+    q: str | None = Query(None, max_length=100),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
 
-    has_history = False
-    if previous is not None:
-        has_history = bool(
-            db.execute(
-                text("SELECT EXISTS (SELECT 1 FROM transactions WHERE user_id = :u AND occurred_on < :start)"),
-                {"u": user_id, "start": current.start},
-            ).scalar_one()
+    resolved_month = month or anchor.strftime("%Y-%m")
+    effective_all_time = (
+        all_time
+        or granularity == "all"
+        or bool((q and q.strip()) or (category and category.strip()))
+    )
+    period = (
+        None
+        if effective_all_time
+        else _resolve_ledger_period(granularity, anchor, month if granularity == "month" else None)
+    )
+
+    rows, total = ledger_view.list_transactions(
+        db,
+        user.id,
+        period,
+        kind=kind,
+        account=account,
+        category=category,
+        q=q or None,
+        all_time=effective_all_time,
+        limit=limit,
+        offset=offset,
+    )
+    summary = (
+        ledger_view.summarize_transactions(
+            db,
+            user.id,
+            period,
+            kind=kind,
+            account=account,
+            category=category,
+            q=q or None,
+            all_time=effective_all_time,
         )
-
-    recent_rows, _ = list_transactions(db, user_id, current, limit=recent)
+        if effective_all_time
+        else None
+    )
     return {
-        "granularity": granularity,
-        "anchor_date": resolved_anchor.isoformat(),
-        "month": resolved_anchor.strftime("%Y-%m"),
-        "period": current.as_json(),
-        "previous_period": previous.as_json() if previous else None,
-        "total_balance_minor": total_balance,
-        "total_saved_minor": total_saved,
-        "accounts": accounts,
-        "summary": {
-            **_flows(db, user_id, current),
-            "previous": _flows(db, user_id, previous) if (previous and has_history) else None,
-        },
-        "recent_transactions": recent_rows,
+        "granularity": "all" if effective_all_time else granularity,
+        "month": resolved_month,
+        "all_time": effective_all_time,
+        "period": None if effective_all_time or period is None else period.as_json(),
+        "total": total,
+        "summary": summary,
+        "transactions": rows,
     }
+
+
+@router.get("/insights")
+def insights(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    today = today_nairobi()
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
+
+    ov = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
+    is_all = granularity == "all"
+    period = (
+        None
+        if is_all
+        else Period(
+            parse_iso_date(ov["period"]["from"]),
+            parse_iso_date(ov["period"]["to"]),
+        )
+    )
+    breakdown = ledger_view.get_insights_breakdown(db, user.id, period, all_time=is_all)
+    return {
+        "overview": ov,
+        **breakdown,
+    }
+
+
+@router.get("/reconcile")
+def reconciliation_status(
+    apply_opening: bool = Query(False),
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    reports = []
+    for provider in chart.PROVIDER_ACCOUNTS:
+        rep = reconcile.reconcile_provider(db, user.id, provider, apply_opening=apply_opening)
+        reports.append(
+            {
+                "provider": rep.provider,
+                "account_id": str(rep.account_id),
+                "opening_transaction_id": str(rep.opening_transaction_id) if rep.opening_transaction_id else None,
+                "opening_balance_minor": rep.opening_balance_minor,
+                "checked_messages": rep.checked_messages,
+                "mismatches": [
+                    {
+                        "message_id": str(m.message_id),
+                        "transaction_id": str(m.transaction_id) if m.transaction_id else None,
+                        "reference": m.reference,
+                        "title": m.title,
+                        "occurred_at": m.occurred_at,
+                        "expected_minor": m.expected_minor,
+                        "reported_minor": m.reported_minor,
+                        "delta_minor": m.delta_minor,
+                        "step_delta_minor": m.step_delta_minor,
+                        "is_root_cause": m.is_root_cause,
+                        "reason": m.reason,
+                        "fix_hint": m.fix_hint,
+                    }
+                    for m in rep.mismatches
+                ],
+            }
+        )
+    return {"providers": reports}

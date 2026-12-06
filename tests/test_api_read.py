@@ -34,11 +34,14 @@ def test_the_overview_has_exactly_the_contract_shape(signed_in):
     response = signed_in.get("/api/overview")
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"month", "period", "previous_period", "total_balance_minor", "accounts",
+    assert set(body) == {"granularity", "anchor_date", "month", "period", "previous_period",
+                         "total_balance_minor", "total_saved_minor", "accounts",
                          "summary", "recent_transactions"}
     assert body["month"] == "2026-11"  # defaults to the current month in Nairobi
-    assert set(body["summary"]) == {"income_minor", "expenses_minor", "saved_minor", "previous"}
-    assert body["summary"]["saved_minor"] == 3_376_000
+    assert body["granularity"] == "month" and body["anchor_date"] == "2026-11-15"
+    assert set(body["summary"]) == {"income_minor", "expenses_minor", "saved_minor", "fees_minor", "previous"}
+    assert body["summary"]["saved_minor"] == 0  # nothing moved into savings this period
+    assert body["total_saved_minor"] == 4_000_000
     assert set(body["accounts"][0]) == {"id", "name", "type", "balance_minor"}
 
 
@@ -66,8 +69,18 @@ def test_the_list_reports_its_total_and_pages(signed_in):
 
 
 def test_the_list_filters(signed_in):
+    body = signed_in.get("/api/transactions?month=2026-11&kind=income").json()
+    assert [t["title"] for t in body["transactions"]] == ["Salary"]
+    assert body["period"] == {"from": "2026-11-01", "to": "2026-11-30"}
+
+
+def test_searching_looks_beyond_the_chosen_month(signed_in):
+    """A search is a search of everything: the month stepper does not silently narrow it."""
     body = signed_in.get("/api/transactions?month=2026-11&kind=expense&q=naivas").json()
-    assert [t["title"] for t in body["transactions"]] == ["Naivas"]
+    # Oct 8, Oct 20 and Nov 14, not just the one inside the chosen month.
+    assert body["all_time"] is True and body["period"] is None
+    assert [t["title"] for t in body["transactions"]] == ["Naivas", "Naivas", "Naivas"]
+    assert body["summary"] is not None  # an all-time list reports its own totals
 
 
 @pytest.mark.parametrize(
@@ -94,4 +107,4 @@ def test_each_user_sees_only_their_own_ledger(signed_in, make_client, session):
     body = other.get("/api/overview").json()
     assert body["total_balance_minor"] == 0 and body["accounts"] == [] and body["recent_transactions"] == []
     assert other.get("/api/transactions").json()["total"] == 0
-    assert signed_in.get("/api/overview").json()["total_balance_minor"] == 9_396_000
+    assert signed_in.get("/api/overview").json()["total_balance_minor"] == 5_396_000

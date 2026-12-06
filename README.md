@@ -89,7 +89,7 @@ Activate the virtual environment and run `pytest` against a dedicated test
 database so development data is never touched:
 
     source .venv/bin/activate
-    TEST_DATABASE_URL="postgresql+psycopg://finance:PASSWORD@127.0.0.1:5433/finance_test" pytest
+    TEST_DATABASE_URL="postgresql+psycopg://finance:PASSWORD@127.0.0.1:5433/synchela_test" pytest
 
 ## Configuration
 
@@ -217,12 +217,12 @@ check (`APP_ORIGINS`) on all state-changing browser endpoints.
 
 ## Testing checklist
 
-- [x] Full `pytest` suite (279 checks) passes cleanly against `finance_test`.
+- [x] Full `pytest` suite (396 checks) passes cleanly against `synchela_test`.
 - [x] `GET /api/health` returns `200 OK` over Tailscale Funnel HTTPS.
 - [x] `POST /api/ingest/sms` rejects missing/invalid tokens with `401`.
 - [x] OTP messages return `{"status": "discarded", "reason": "otp"}` without DB writes.
 - [ ] Live `MPESA`, `CoopBank`, `ZIIDI`, and `ETICALTD` rules forward cleanly from Android into the Ledger.
-- [x] `senti-web` authenticates via Vercel proxy and loads overview + ledger data.
+- [x] `synchela-web` authenticates via Vercel proxy and loads overview + ledger data.
 
 ## Roadmap
 

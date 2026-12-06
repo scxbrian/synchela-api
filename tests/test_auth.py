@@ -1,6 +1,7 @@
 """Accounts, sessions, lockout and API tokens, against a real database."""
 
 import hashlib
+from datetime import timedelta
 
 import pytest
 from argon2 import PasswordHasher
@@ -12,6 +13,7 @@ from app.services import auth
 
 PASSWORD = "a perfectly fine passphrase"
 EMAIL = "brian@example.com"
+MINUTE = timedelta(minutes=1)
 
 
 @pytest.fixture
@@ -130,19 +132,31 @@ def test_an_expired_session_is_rejected(session, user):
 
 def test_an_idle_session_is_rejected(session, user):
     _, token = auth.login(session, EMAIL, PASSWORD)
-    sql(session, "UPDATE sessions SET last_seen_at = now() - interval '15 days'")
+    sql(session, "UPDATE sessions SET last_seen_at = now() - :age", age=auth.SESSION_IDLE + MINUTE)
     assert auth.authenticate_session(session, token) is None
 
 
-def test_using_a_session_refreshes_last_seen_but_not_on_every_request(session, user):
+def test_a_session_just_inside_the_idle_window_still_works(session, user):
     _, token = auth.login(session, EMAIL, PASSWORD)
-    sql(session, "UPDATE sessions SET last_seen_at = now() - interval '2 hours'")
-    auth.authenticate_session(session, token)
-    assert sql(session, "SELECT last_seen_at > now() - interval '1 minute' FROM sessions").scalar_one()
+    sql(session, "UPDATE sessions SET last_seen_at = now() - :age", age=auth.SESSION_IDLE - MINUTE)
+    assert auth.authenticate_session(session, token) is not None
 
-    sql(session, "UPDATE sessions SET last_seen_at = now() - interval '10 minutes'")
-    auth.authenticate_session(session, token)
-    assert sql(session, "SELECT last_seen_at < now() - interval '5 minutes' FROM sessions").scalar_one()
+
+def test_using_a_session_refreshes_last_seen_but_not_on_every_request(session, user):
+    """Written against the constants, not against fixed intervals: the rule is what matters,
+    and tightening SESSION_IDLE should not quietly turn this test into a different one."""
+    _, token = auth.login(session, EMAIL, PASSWORD)
+
+    # Idle longer than the write interval, but still signed in: "last seen" is brought forward.
+    sql(session, "UPDATE sessions SET last_seen_at = now() - :age", age=auth.TOUCH_EVERY + MINUTE)
+    assert auth.authenticate_session(session, token) is not None
+    assert sql(session, "SELECT last_seen_at > now() - :age FROM sessions", age=MINUTE).scalar_one()
+
+    # Used again straight afterwards: no second write, so the row is left where it was.
+    recent = auth.TOUCH_EVERY / 2
+    sql(session, "UPDATE sessions SET last_seen_at = now() - :age", age=recent)
+    assert auth.authenticate_session(session, token) is not None
+    assert sql(session, "SELECT last_seen_at < now() - :age FROM sessions", age=recent / 2).scalar_one()
 
 
 def test_a_disabled_user_loses_access_immediately(session, user):

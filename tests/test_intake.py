@@ -46,6 +46,34 @@ def balances(db, user):
     return {name: int(total) for name, total in rows if total != 0}
 
 
+NOT_AN_ANCHOR = "transaction_id IN (SELECT id FROM transactions WHERE kind <> 'opening')"
+
+
+def flows(db, user):
+    """Net per account name from real activity, ignoring the balance anchors intake writes.
+
+    An SMS that quotes the balance after the event makes intake anchor the wallet to that
+    figure (see test_a_reported_balance_anchors_the_wallet). These tests are about what a
+    message *means*, so they look at the activity and not at the anchor.
+    """
+    rows = db.execute(
+        text(
+            "SELECT a.name, sum(e.amount_minor) FROM entries e"
+            " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+            " JOIN transactions t ON t.id = e.transaction_id"
+            " WHERE e.user_id = :u AND t.kind <> 'opening' GROUP BY a.name"
+        ),
+        {"u": user},
+    ).all()
+    return {name: int(total) for name, total in rows if total != 0}
+
+
+def one_kind(db, user):
+    return db.execute(
+        text("SELECT kind FROM transactions WHERE user_id = :u AND kind <> 'opening'"), {"u": user}
+    ).scalar_one()
+
+
 def count(db, user, table, where="true"):
     return db.execute(text(f"SELECT count(*) FROM {table} WHERE user_id = :u AND {where}"), {"u": user}).scalar_one()
 
@@ -68,10 +96,10 @@ def test_a_ziidi_withdrawal_and_its_mpesa_credit_become_one_transfer(db, user, o
 
     assert (first.status, second.status) == ("created", "merged")
     assert first.transaction_id == second.transaction_id
-    assert balances(db, user) == {"Ziidi": -10_000, "M-Pesa": 10_000}
-    assert count(db, user, "transactions") == 1
+    assert flows(db, user) == {"Ziidi": -10_000, "M-Pesa": 10_000}
+    assert count(db, user, "transactions", "kind <> 'opening'") == 1
     assert count(db, user, "source_messages", "transaction_id IS NOT NULL") == 2
-    assert db.execute(text("SELECT kind FROM transactions WHERE user_id = :u"), {"u": user}).scalar_one() == "transfer"
+    assert one_kind(db, user) == "transfer"
     settle(db)
 
 
@@ -79,7 +107,7 @@ def test_the_stages_of_a_coop_deposit_post_one_transfer(db, user):
     first = send(db, user, case("CoopBank", "you have sent Ksh. 100.0"))
     second = send(db, user, case("CoopBank", "Account Deposit of KES 100 to account 01101234560001 was successful"))
     assert (first.status, second.status) == ("created", "merged")
-    assert balances(db, user) == {"M-Pesa": -10_000, "Co-op Bank": 10_000}
+    assert flows(db, user) == {"M-Pesa": -10_000, "Co-op Bank": 10_000}
     settle(db)
 
 
@@ -88,7 +116,7 @@ def test_a_retry_with_a_new_arrival_time_still_counts_once(db, user):
     assert send(db, user, c).status == "created"
     later = ingest_sms(db, user, c.sender, c.body, datetime(2026, 11, 12, 9, 40, tzinfo=UTC))
     assert later.status == "merged"
-    assert balances(db, user) == {"M-Pesa": -500, "Airtime & Data": 500}
+    assert flows(db, user) == {"M-Pesa": -500, "Airtime & Data": 500}
 
 
 def test_the_identical_message_twice_is_a_duplicate(db, user):
@@ -96,32 +124,32 @@ def test_the_identical_message_twice_is_a_duplicate(db, user):
     send(db, user, c)
     assert send(db, user, c).status == "duplicate"
     assert count(db, user, "source_messages") == 1
-    assert count(db, user, "transactions") == 1
+    assert count(db, user, "transactions", "kind <> 'opening'") == 1
 
 
 # ---- what each kind of message means -----------------------------------------------------
 def test_a_fee_is_its_own_line_inside_the_same_transaction(db, user):
     out = send(db, user, case("MPESA", "UKX1Y2Z3A4"))  # synthetic: Ksh500 sent, Ksh7 cost
     assert out.status == "created"
-    assert balances(db, user) == {"M-Pesa": -50_700, "Uncategorised": 50_000, "Fees": 700}
-    assert count(db, user, "entries") == 3
+    assert flows(db, user) == {"M-Pesa": -50_700, "Uncategorised": 50_000, "Fees": 700}
+    assert count(db, user, "entries", NOT_AN_ANCHOR) == 3
     settle(db)
 
 
 def test_money_from_a_person_is_income(db, user):
     send(db, user, case("MPESA", "UKC5C1TT1I"))
-    assert balances(db, user) == {"M-Pesa": 10_000, "Uncategorised Income": -10_000}
-    assert db.execute(text("SELECT kind FROM transactions WHERE user_id = :u"), {"u": user}).scalar_one() == "income"
+    assert flows(db, user) == {"M-Pesa": 10_000, "Uncategorised Income": -10_000}
+    assert one_kind(db, user) == "income"
 
 
 def test_airtime_goes_to_its_own_category(db, user):
     send(db, user, case("MPESA", "UKC8X1QHD3"))
-    assert balances(db, user) == {"M-Pesa": -500, "Airtime & Data": 500}
+    assert flows(db, user) == {"M-Pesa": -500, "Airtime & Data": 500}
 
 
 def test_investing_in_ziidi_is_a_transfer_not_spending(db, user):
     send(db, user, case("ZIIDI", "UKC8X1QV16"))
-    assert balances(db, user) == {"M-Pesa": -42_800, "Ziidi": 42_800}
+    assert flows(db, user) == {"M-Pesa": -42_800, "Ziidi": 42_800}
 
 
 def test_an_etica_withdrawal_moves_money_into_mpesa(db, user):
@@ -131,13 +159,47 @@ def test_an_etica_withdrawal_moves_money_into_mpesa(db, user):
 
 def test_a_card_payment_is_spending_from_the_bank(db, user):
     send(db, user, case("CoopBank", "SPOTIFY"))
-    assert balances(db, user) == {"Co-op Bank": -20_900, "Uncategorised": 20_900}
+    # A known payee is categorised on the way in rather than left for the user to sort out.
+    assert flows(db, user) == {"Co-op Bank": -20_900, "Entertainment": 20_900}
 
 
 def test_the_day_comes_from_the_message_when_it_has_one(db, user):
     send(db, user, case("MPESA", "UKF8X24QSV"))
-    day = db.execute(text("SELECT occurred_on FROM transactions WHERE user_id = :u"), {"u": user}).scalar_one()
+    day = db.execute(
+        text("SELECT occurred_on FROM transactions WHERE user_id = :u AND kind <> 'opening'"), {"u": user}
+    ).scalar_one()
     assert str(day) == "2026-11-15"
+
+
+# ---- the balance an SMS reports ----------------------------------------------------------
+def test_a_reported_balance_anchors_the_wallet(db, user):
+    """M-Pesa states the balance after the event, so the ledger adopts it.
+
+    The user's wallet did not start at zero, and no one wants to type in an opening
+    balance. The difference between what the ledger knows and what the message reports is
+    booked against Opening Balances, so the books still sum to zero.
+    """
+    send(db, user, case("MPESA", "UKC8X1QHD3"))  # Ksh5 of airtime, new balance Ksh133.00
+    assert balances(db, user) == {
+        "M-Pesa": 13_300,
+        "Airtime & Data": 500,
+        "Opening Balances": -13_800,
+    }
+    assert count(db, user, "transactions", "kind = 'opening'") == 1
+    assert sum(balances(db, user).values()) == 0
+
+
+def test_a_later_message_moves_the_anchor_instead_of_stacking_on_it(db, user):
+    """Each new reported balance re-anchors the wallet; it never drifts by the sum of them."""
+    send(db, user, case("MPESA", "UKC8X1QHD3"))
+    send(db, user, case("MPESA", "UKC5C1TT1I"))  # +Ksh100 received, balance still Ksh133.00
+    assert balances(db, user)["M-Pesa"] == 13_300
+    assert flows(db, user) == {
+        "M-Pesa": 9_500,  # -500 airtime, +10,000 received
+        "Airtime & Data": 500,
+        "Uncategorised Income": -10_000,
+    }
+    settle(db)
 
 
 # ---- things that must NOT become money ---------------------------------------------------
@@ -186,7 +248,7 @@ def test_two_messages_that_disagree_about_one_event_are_flagged_not_merged(db, u
     assert ingest_sms(db, user, "MPESA", paybill, datetime(2026, 3, 31, 7, 18, tzinfo=UTC)).status == "created"
     out = send(db, user, case("CoopBank", "Account Deposit of KES 100 to account 01101234560001 was successful"))
     assert (out.status, out.reason) == ("conflict", "conflicts_with_existing_transaction")
-    assert count(db, user, "transactions") == 1  # nothing silently rewritten
+    assert count(db, user, "transactions", "kind <> 'opening'") == 1  # nothing silently rewritten
     assert count(db, user, "source_messages", "parse_status = 'unrecognised'") == 1
 
 

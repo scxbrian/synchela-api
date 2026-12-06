@@ -13,6 +13,7 @@ from sqlalchemy import text
 PROVIDER_ACCOUNTS: dict[str, tuple[str, str]] = {
     "mpesa": ("M-Pesa", "mpesa"),
     "coop": ("Co-op Bank", "bank"),
+    "equity": ("Equity Bank", "bank"),
     "mshwari": ("M-Shwari", "savings"),
     "ziidi": ("Ziidi", "mmf"),
     "etica": ("Etica", "mmf"),

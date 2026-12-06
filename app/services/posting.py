@@ -146,6 +146,14 @@ def build_plan(db: Any, user_id: UUID, p: Parsed) -> Plan:
             f"Till {p.counterparty_ref}" if p.counterparty_ref else None,
         )
 
+    if p.kind == "coop.deposit_from_mpesa":
+        # "your M-PESA to Account Deposit ... was successful": the money left the user's own
+        # wallet, so the source is M-Pesa by definition and needs no counterparty lookup.
+        entries = [(asset("mpesa"), -(amount + p.fee_minor)), (asset("coop"), amount)]
+        if p.fee_minor:
+            entries.append((category("expense", chart.FEES), p.fee_minor))
+        return Plan("transfer", "To Co-op Bank", tuple(entries))
+
     if p.kind == "equity.card_purchase":
         if p.currency != "KES":
             raise NeedsReview("foreign_currency")

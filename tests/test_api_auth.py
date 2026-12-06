@@ -166,10 +166,15 @@ def test_the_phone_can_post_a_message_and_it_becomes_a_transaction(make_client, 
     response = client.post("/api/ingest/sms", json=sms(), headers=bearer(token))
     assert response.status_code == 200
     assert response.json()["status"] == "created"
-    balance = session.execute(
-        text("SELECT sum(amount_minor) FROM entries e JOIN ledger_accounts a ON a.id = e.ledger_account_id"
-             " WHERE e.user_id = :u AND a.name = 'M-Pesa'"), {"u": user}).scalar_one()
-    assert balance == -500
+    # The activity, not the balance: the message also reports the wallet's balance, which
+    # intake anchors with an opening adjustment (see test_intake.py).
+    spent = session.execute(
+        text("SELECT sum(amount_minor) FROM entries e"
+             " JOIN ledger_accounts a ON a.id = e.ledger_account_id"
+             " JOIN transactions t ON t.id = e.transaction_id"
+             " WHERE e.user_id = :u AND a.name = 'M-Pesa' AND t.kind <> 'opening'"),
+        {"u": user}).scalar_one()
+    assert spent == -500
 
 
 def test_a_retry_answers_200_and_counts_once(make_client, session, user, token):
@@ -177,7 +182,10 @@ def test_a_retry_answers_200_and_counts_once(make_client, session, user, token):
     client.post("/api/ingest/sms", json=sms(), headers=bearer(token))
     again = client.post("/api/ingest/sms", json=sms(), headers=bearer(token))
     assert (again.status_code, again.json()["status"]) == (200, "duplicate")
-    assert session.execute(text("SELECT count(*) FROM transactions WHERE user_id = :u"), {"u": user}).scalar_one() == 1
+    posted = session.execute(
+        text("SELECT count(*) FROM transactions WHERE user_id = :u AND kind <> 'opening'"), {"u": user}
+    ).scalar_one()
+    assert posted == 1
 
 
 def test_a_login_code_is_acknowledged_but_never_stored(make_client, session, user, token):

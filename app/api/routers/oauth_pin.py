@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest
 from urllib.request import urlopen
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -66,14 +66,18 @@ def _verify_state(cookie_val: str | None, state_param: str | None, provider: str
         raise Unauthorized("OAuth state signature mismatch.")
     try:
         data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise Unauthorized("Malformed OAuth state.")
         signed_provider = data.get("p")
         # `.get("exp", 0)` only defaults an ABSENT key: an explicit null, or any
         # non-numeric value, reached int() and raised, turning a failed verification
         # into a 500. The signature has already matched at this point, so this is
         # defensive, but it must still fail as an authorization error.
         expires_at = int(data.get("exp") or 0)
-    except (ValueError, TypeError):
-        raise Unauthorized("Malformed OAuth state.") from None
+    except Unauthorized:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise Unauthorized("Malformed OAuth state.") from exc
     if signed_provider != provider or expires_at < int(time.time()):
         raise Unauthorized("OAuth state expired.")
 
@@ -111,7 +115,7 @@ def _exchange_google_code(code: str, redirect_uri: str) -> dict:
     with urlopen(req, timeout=10) as resp:
         tokens = json.loads(resp.read().decode("utf-8"))
 
-    access_token = tokens.get("access_token")
+    access_token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not access_token:
         raise Unauthorized("Google token exchange failed.")
     info_req = UrlRequest(
@@ -119,7 +123,10 @@ def _exchange_google_code(code: str, redirect_uri: str) -> dict:
         headers={"Authorization": f"Bearer {access_token}"},
     )
     with urlopen(info_req, timeout=10) as info_resp:
-        return json.loads(info_resp.read().decode("utf-8"))
+        info = json.loads(info_resp.read().decode("utf-8"))
+    if not isinstance(info, dict):
+        raise Unauthorized("Invalid Google userinfo response.")
+    return info
 
 
 def _decode_jwt_payload_unverified(jwt_token: str) -> dict:
@@ -127,11 +134,17 @@ def _decode_jwt_payload_unverified(jwt_token: str) -> dict:
     if len(parts) != 3:
         raise Unauthorized("Invalid ID token.")
     padded = parts[1] + "=" * (-len(parts[1]) % 4)
-    return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise Unauthorized("Invalid ID token payload.") from exc
+    if not isinstance(payload, dict):
+        raise Unauthorized("Invalid ID token payload.")
+    return payload
 
 
 @router.get("/auth/oauth/{provider}/start", dependencies=[Depends(rate_limit("oauth_start", 20, 60))])
-def oauth_start(provider: str, request: Request, response: Response) -> RedirectResponse:
+def oauth_start(provider: str, request: Request) -> RedirectResponse:
     if provider not in ("google", "apple"):
         raise AppError("Unsupported OAuth provider.")
 
@@ -154,6 +167,7 @@ def oauth_start(provider: str, request: Request, response: Response) -> Redirect
                 "scope": "openid email profile",
                 "state": state,
                 "access_type": "online",
+                "prompt": "select_account",
             }
         )
     else:
@@ -212,9 +226,11 @@ async def oauth_callback(
         if isinstance(raw_user, str) and raw_user.strip():
             try:
                 parsed_user = json.loads(raw_user)
-                given = (parsed_user.get("name") or {}).get("firstName", "")
-                family = (parsed_user.get("name") or {}).get("lastName", "")
-                form_user_name = f"{given} {family}".strip() or None
+                if isinstance(parsed_user, dict):
+                    name_obj = parsed_user.get("name")
+                    given = name_obj.get("firstName", "") if isinstance(name_obj, dict) else ""
+                    family = name_obj.get("lastName", "") if isinstance(name_obj, dict) else ""
+                    form_user_name = f"{given} {family}".strip() or None
             except ValueError:
                 pass
 
@@ -259,11 +275,10 @@ async def oauth_callback(
             "ua": (request.headers.get("user-agent", "")[:255]) or None,
         },
     )
-    db.commit()
-
     resp = RedirectResponse(url=_frontend_redirect("/#overview"), status_code=302)
     resp.delete_cookie(STATE_COOKIE, path="/")
     set_session_cookie(resp, session_token)
+    db.commit()
     return resp
 
 

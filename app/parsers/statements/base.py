@@ -96,8 +96,20 @@ def signed_minor(raw: str | None) -> int | None:
 
 
 def extract_holder_phones(header_text: str) -> set[str]:
-    """Extract normalized 9-digit Kenyan phone suffixes (e.g. '705984412') from page-1 metadata."""
-    return {m.group(1) for m in re.finditer(r"(?:\+?254|0)([17]\d{8})\b", header_text[:1500])}
+    """Extract normalized 9-digit Kenyan phone suffixes (e.g. '705984412') from page-1 metadata.
+
+    An account number is a long digit run that can hide something phone-shaped (Equity's
+    '0170123456789' contains '123456789'), and a false suffix here makes
+    contains_holder_phone() mistake an ordinary payment for a transfer to the user's own
+    wallet. A candidate therefore counts only when it does not sit inside a longer run.
+    """
+    found: set[str] = set()
+    for m in re.finditer(r"(?:\+?254|0)([17]\d{8})\b", header_text[:1500]):
+        before = header_text[: m.start()]
+        if len(before) - len(before.rstrip("0123456789")):
+            continue  # embedded in a longer number, e.g. an account number
+        found.add(m.group(1))
+    return found
 
 
 def contains_holder_phone(text_val: str, holder_phones: set[str]) -> bool:

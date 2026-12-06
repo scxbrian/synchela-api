@@ -90,11 +90,19 @@ def ledger(db):
 # ---- the summary -------------------------------------------------------------------------
 def test_the_summary_matches_the_hand_computed_numbers(db, ledger):
     summary = build_overview(db, ledger["user"], "2026-11", TODAY)["summary"]
+    # saved_minor is money that actually moved into a savings or MMF account in the period,
+    # not income minus expenses: nothing moved into Ziidi after its opening balance.
     assert summary == {
         "income_minor": 6_500_000,
         "expenses_minor": 3_124_000,
-        "saved_minor": 3_376_000,
-        "previous": {"income_minor": 6_200_000, "expenses_minor": 3_680_000, "saved_minor": 2_520_000},
+        "saved_minor": 0,
+        "fees_minor": 700,
+        "previous": {
+            "income_minor": 6_200_000,
+            "expenses_minor": 3_680_000,
+            "saved_minor": 0,
+            "fees_minor": 0,
+        },
     }
 
 
@@ -133,8 +141,10 @@ def test_a_fee_counts_as_spending_and_is_reported_on_its_own(db):
 # ---- balances ----------------------------------------------------------------------------
 def test_the_total_is_the_sum_of_the_accounts(db, ledger):
     out = build_overview(db, ledger["user"], "2026-11", TODAY)
-    assert out["total_balance_minor"] == 9_396_000  # 40,000 opening + 127,000 income - 73,040 spent
-    assert sum(a["balance_minor"] for a in out["accounts"]) == out["total_balance_minor"]
+    # The headline balance is spendable money; savings and MMF balances are reported apart.
+    assert out["total_balance_minor"] == 5_396_000  # bank 4,630,700 + M-Pesa 765,300
+    assert out["total_saved_minor"] == 4_000_000  # the Ziidi opening balance
+    assert sum(a["balance_minor"] for a in out["accounts"]) == 9_396_000
 
 
 def test_money_dated_in_the_future_is_not_in_the_balance_until_its_day(db, ledger):
@@ -164,7 +174,8 @@ def test_archived_accounts_are_hidden_but_their_money_still_counts(db):
     post(db, u, "opening", "Open", at(11, 1), (live, 100), (old, 900), (eq, -1000))
     out = build_overview(db, u, "2026-11", TODAY)
     assert [a["name"] for a in out["accounts"]] == ["Bank"]
-    assert out["total_balance_minor"] == 1000
+    assert out["total_balance_minor"] == 100  # the live bank account
+    assert out["total_saved_minor"] == 900  # the archived savings account still counts
 
 
 # ---- recent activity ---------------------------------------------------------------------
@@ -207,7 +218,7 @@ def test_an_empty_earlier_period_is_zero_not_missing(db):
     bank, salary = make_account(db, u, "Bank", "asset", "bank"), make_account(db, u, "Salary", "income")
     post(db, u, "income", "Salary", at(8, 5), (bank, 100), (salary, -100))  # history exists, but not in October
     previous = build_overview(db, u, "2026-11", TODAY)["summary"]["previous"]
-    assert previous == {"income_minor": 0, "expenses_minor": 0, "saved_minor": 0}
+    assert previous == {"income_minor": 0, "expenses_minor": 0, "saved_minor": 0, "fees_minor": 0}
 
 
 def test_a_future_month_is_simply_empty(db, ledger):
@@ -220,7 +231,9 @@ def test_a_future_month_is_simply_empty(db, ledger):
 def test_a_brand_new_user_gets_a_well_formed_empty_overview(db):
     out = build_overview(db, make_user(db), "2026-11", TODAY)
     assert out["total_balance_minor"] == 0 and out["accounts"] == [] and out["recent_transactions"] == []
-    assert out["summary"] == {"income_minor": 0, "expenses_minor": 0, "saved_minor": 0, "previous": None}
+    assert out["summary"] == {
+        "income_minor": 0, "expenses_minor": 0, "saved_minor": 0, "fees_minor": 0, "previous": None,
+    }
 
 
 # ---- days, and people --------------------------------------------------------------------

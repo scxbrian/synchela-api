@@ -46,6 +46,9 @@ BASE_ENV = {
     "GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
     "GOOGLE_REDIRECT_URI": "",
     "APPLE_CLIENT_ID": "",
+    "APPLE_TEAM_ID": "",
+    "APPLE_KEY_ID": "",
+    "APPLE_PRIVATE_KEY": "",
     "APPLE_REDIRECT_URI": "",
 }
 
@@ -256,6 +259,7 @@ def test_google_start_redirects_to_google_with_the_expected_parameters(plain_cli
     assert params["response_type"] == ["code"]
     assert params["scope"] == ["openid email profile"]
     assert params["state"]
+    assert params["prompt"] == ["select_account"]
 
 
 def test_google_start_sets_the_state_cookie_to_the_state_it_sent(plain_client):

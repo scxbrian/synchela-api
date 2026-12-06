@@ -6,9 +6,10 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.core.clock import today_nairobi
 from app.services import chart
 from app.services.ledger_view import list_transactions
-from app.services.periods import Period, periods_for_granularity
+from app.services.periods import Period, parse_month, periods_for_granularity
 
 # Contract "type" values. Money market funds are savings products from the user's point of view.
 ACCOUNT_TYPES = {"mpesa": "mpesa", "bank": "bank", "cash": "cash", "savings": "savings", "mmf": "savings"}
@@ -130,12 +131,18 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int
 def build_overview(
     db: Any,
     user_id: UUID,
-    today: date,
+    today: date | str,
+    legacy_today: date | None = None,
     *,
     granularity: str = "month",
     anchor: date | None = None,
     recent: int = 5,
 ) -> dict:
+    # Legacy call shape, still used by callers that only ever ask for one month:
+    #   build_overview(db, user_id, "2026-11", today)
+    if isinstance(today, str):
+        year, month_no = parse_month(today)
+        granularity, anchor, today = "month", date(year, month_no, 1), legacy_today or today_nairobi()
     resolved_anchor = anchor or today
     earliest: date | None = None
     if granularity == "all":
