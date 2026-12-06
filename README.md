@@ -1,6 +1,6 @@
-# senti-api
+# synchela-api
 
-The backend of **Senti**, a personal finance tracker for Kenyan shillings: an
+The backend of **SyncHela**, a personal finance tracker for Kenyan shillings: an
 append-only double-entry ledger of income, spending, and transfers across
 M-Pesa, bank, money market funds, and cash, powered by real-time Android SMS
 webhook ingestion, statement/receipt parsing, and monthly analysis. It is built
