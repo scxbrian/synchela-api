@@ -9,6 +9,7 @@ from app.api.deps import current_user, require_allowed_origin
 from app.core.clock import today_nairobi
 from app.core.db import get_db
 from app.services.auth import AuthUser
+from app.services.payroll import calculate_kenya_payroll, get_user_payroll
 from app.services.periods import MONTH_PATTERN, parse_month, whole_month
 
 router = APIRouter(prefix="/budgets", tags=["budgets"])
@@ -16,6 +17,15 @@ router = APIRouter(prefix="/budgets", tags=["budgets"])
 
 class BudgetUpsert(BaseModel):
     limit_minor: int = Field(..., gt=0, le=9_000_000_000_000)
+
+
+class PayrollUpsert(BaseModel):
+    gross_minor: int = Field(..., ge=0, le=9_000_000_000_000)
+    sacco_minor: int = Field(0, ge=0, le=9_000_000_000_000)
+    loan_minor: int = Field(0, ge=0, le=9_000_000_000_000)
+    other_deductions_minor: int = Field(0, ge=0, le=9_000_000_000_000)
+    working_days_per_month: int = Field(22, ge=1, le=31)
+    hours_per_day: float = Field(8.0, gt=0, le=24)
 
 
 def _status_for(spent_minor: int, limit_minor: int) -> tuple[str, float]:
@@ -134,7 +144,88 @@ def list_budgets(
         "total_remaining_minor": total_budget_minor - total_spent_minor,
         "alerts": alerts,
         "budgets": items,
+        "payroll": get_user_payroll(db, user.id),
     }
+
+
+@router.get("/payroll")
+def get_payroll(
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return get_user_payroll(db, user.id)
+
+
+@router.put("/payroll", dependencies=[Depends(require_allowed_origin)])
+def upsert_payroll(
+    payload: PayrollUpsert,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    db.execute(
+        text(
+            """
+            INSERT INTO payroll_profiles (
+                user_id,
+                gross_minor,
+                sacco_minor,
+                loan_minor,
+                other_deductions_minor,
+                working_days_per_month,
+                hours_per_day
+            )
+            VALUES (
+                :user_id,
+                :gross_minor,
+                :sacco_minor,
+                :loan_minor,
+                :other_deductions_minor,
+                :working_days_per_month,
+                :hours_per_day
+            )
+            ON CONFLICT (user_id)
+            DO UPDATE SET
+                gross_minor = EXCLUDED.gross_minor,
+                sacco_minor = EXCLUDED.sacco_minor,
+                loan_minor = EXCLUDED.loan_minor,
+                other_deductions_minor = EXCLUDED.other_deductions_minor,
+                working_days_per_month = EXCLUDED.working_days_per_month,
+                hours_per_day = EXCLUDED.hours_per_day,
+                updated_at = now()
+            """
+        ),
+        {
+            "user_id": str(user.id),
+            "gross_minor": payload.gross_minor,
+            "sacco_minor": payload.sacco_minor,
+            "loan_minor": payload.loan_minor,
+            "other_deductions_minor": payload.other_deductions_minor,
+            "working_days_per_month": payload.working_days_per_month,
+            "hours_per_day": payload.hours_per_day,
+        },
+    )
+    db.commit()
+    return calculate_kenya_payroll(
+        payload.gross_minor,
+        sacco_minor=payload.sacco_minor,
+        loan_minor=payload.loan_minor,
+        other_deductions_minor=payload.other_deductions_minor,
+        working_days_per_month=payload.working_days_per_month,
+        hours_per_day=payload.hours_per_day,
+    ).as_dict()
+
+
+@router.delete("/payroll", dependencies=[Depends(require_allowed_origin)])
+def delete_payroll(
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    db.execute(
+        text("DELETE FROM payroll_profiles WHERE user_id = :user_id"),
+        {"user_id": str(user.id)},
+    )
+    db.commit()
+    return calculate_kenya_payroll(0).as_dict()
 
 
 @router.put("/{category_id}", dependencies=[Depends(require_allowed_origin)])

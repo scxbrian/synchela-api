@@ -10,6 +10,7 @@ from app.core.db import get_db
 from app.services import chart, ledger_view, reconcile
 from app.services.auth import AuthUser
 from app.services.overview import build_overview
+from app.services.payroll import get_user_payroll
 from app.services.periods import (
     DATE_PATTERN,
     GRANULARITY_PATTERN,
@@ -61,7 +62,9 @@ def overview(
         anchor = date(y, m, 1)
     else:
         anchor = today
-    return build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
+    payload = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
+    payload["payroll"] = get_user_payroll(db, user.id)
+    return payload
 
 
 @router.get("/transactions")
