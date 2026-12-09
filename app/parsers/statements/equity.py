@@ -147,14 +147,19 @@ def _signed_amount(raw: str | None) -> tuple[int, bool] | None:
 
 
 def _extract_account_no(page1_text: str) -> str | None:
+    compact = re.sub(r"\s+", " ", page1_text)
+    de_kerned = re.sub(r"\s*/\s*", "/", compact)
+    de_kerned = re.sub(r"(?<=[A-Za-z])\s+(?=[A-Za-z](?:\b|\.))", "", de_kerned)
     patterns = (
-        r"A/C\s*No\.?\s*:?\s*(\d{8,16})\b",
-        r"(?:Account\s*(?:No|Number|#))\s*:?\s*(\d{8,16})\b",
+        r"A/C\s*No\.?\s*:?\s*(\d{8,17})\b",
+        r"(?:Account\s*(?:No|Number|#))\s*:?\s*(\d{8,17})\b",
+        r"\b(\d{10,16})\s*-\s*EQUITY\b",
     )
-    for pat in patterns:
-        m = re.search(pat, page1_text, re.IGNORECASE)
-        if m:
-            return m.group(1)
+    for text_variant in (compact, de_kerned):
+        for pat in patterns:
+            m = re.search(pat, text_variant, re.IGNORECASE)
+            if m:
+                return m.group(1)
     return None
 
 
@@ -165,11 +170,7 @@ def _is_tx_header(low_cells: list[str]) -> bool:
 
 
 def _pick_tables(pdf) -> list[list[list[str]]]:
-    """The first extraction strategy that finds a real transaction header wins.
-
-    Equity PDFs come both fully ruled and borderless, and a ruled page can also yield
-    junk grid tables, so a strategy that produced *some* table is not good enough.
-    """
+    """The first extraction strategy that finds a real transaction header wins."""
     fallback: list[list[list[str]]] = []
     for vertical, horizontal in (("lines", "lines"), ("text", "lines"), ("text", "text")):
         tables = extract_tables_all_pages(pdf, vertical_strategy=vertical, horizontal_strategy=horizontal)
@@ -189,11 +190,7 @@ def _cell(cells: list[str], idx: int | None) -> str:
 
 
 def _cell_with_marker(cells: list[str], idx: int | None) -> str:
-    """The cell, plus a following bare 'Cr'/'Dr' that the table split into its own column.
-
-    Without this an overdrawn 'Dr' balance reads as a positive number and the importer's
-    opening anchor is written with the wrong sign.
-    """
+    """The cell, plus a following bare 'Cr'/'Dr' that the table split into its own column."""
     value = _cell(cells, idx)
     if not value or idx is None:
         return value
@@ -220,23 +217,15 @@ def _classify_equity_row(narr: str, inflow: bool, holder_phones: set[str]) -> tu
 
 
 def _reference(narr: str, occ: datetime, amt: int, bal: int | None, idx: int, used: set[str]) -> str:
-    """A reference that is unique within the statement and stable across re-imports.
-
-    Equity has no per-row transaction id; the only candidate is a token embedded in the
-    narration, and one token is routinely shared by a transaction and its own charge row.
-    The first row to claim a token keeps it; anything else gets a deterministic digest, so
-    no row is ever silently swallowed as a duplicate of another.
-    """
     digest = hashlib.sha256(f"{occ.date()}:{narr}:{amt}:{bal}:{idx}".encode()).hexdigest()[:16].upper()
     candidate = ""
     for token in (t.strip() for t in narr.split("/")):
         if not re.fullmatch(r"[A-Z0-9]{8,16}", token) or token in _NOT_A_REFERENCE:
             continue
         if re.fullmatch(r"(?:254|0)[17]\d{8}", token):
-            continue  # a phone number, shared by every row that pays the same person
+            continue
         digits = sum(c.isdigit() for c in token)
         letters = sum(c.isalpha() for c in token)
-        # A real reference is mostly digits, or an M-Pesa-style 10-character receipt code.
         if digits >= 4 or (len(token) == 10 and digits >= 2 and letters >= 2):
             candidate = token
             break
@@ -245,15 +234,124 @@ def _reference(narr: str, occ: datetime, amt: int, bal: int | None, idx: int, us
     return f"EQ-{digest}"
 
 
-def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedStatement:
-    with open_pdf(pdf_bytes, password) as pdf:
-        page1_text = pdf.pages[0].extract_text() or ""
-        if not page1_text.strip():
-            raise StatementParseError("No extractable text found in Equity Bank PDF.")
-        account_id = _extract_account_no(page1_text)
-        holder_phones = extract_holder_phones(page1_text)
-        tables = _pick_tables(pdf)
+def _extract_tables_by_word_coords(pdf) -> list[list[list[str]]]:
+    """Slice borderless Equity rows using header (x0, x1) coordinates and merge wrapped lines."""
+    extracted: list[list[list[str]]] = []
+    for page in pdf.pages:
+        words = page.extract_words(use_text_flow=False, keep_blank_chars=False) or []
+        if not words:
+            continue
 
+        lines: list[list[dict]] = []
+        for w in sorted(words, key=lambda item: (round(item["top"] / 3), item["x0"])):
+            if not lines or abs(w["top"] - lines[-1][0]["top"]) > 4.5:
+                lines.append([w])
+            else:
+                lines[-1].append(w)
+
+        header_idx = None
+        col_bounds: list[tuple[str, float, float]] = []
+        for li, line_words in enumerate(lines):
+            line_words.sort(key=lambda item: item["x0"])
+            joined = " ".join(w["text"].lower() for w in line_words)
+            if ("particulars" in joined or "narration" in joined or "details" in joined) and "balance" in joined:
+                anchors: list[tuple[str, float, float]] = []
+                for idx_w, w in enumerate(line_words):
+                    t = w["text"].lower()
+                    nxt_w = line_words[idx_w + 1] if idx_w + 1 < len(line_words) else None
+                    nxt = nxt_w["text"].lower() if nxt_w else ""
+                    if t == "date" and not any(a[0] == "Date" for a in anchors):
+                        anchors.append(("Date", w["x0"], w["x1"]))
+                    elif t == "value":
+                        end_x1 = nxt_w["x1"] if (nxt_w and nxt == "date") else w["x1"]
+                        anchors.append(("Value Date", w["x0"], end_x1))
+                    elif t in ("particulars", "narration", "details", "description"):
+                        anchors.append(("Particulars", w["x0"], w["x1"]))
+                    elif t == "money" and nxt == "out" and nxt_w:
+                        anchors.append(("Money Out", w["x0"], nxt_w["x1"]))
+                    elif t in ("debit", "withdrawals"):
+                        anchors.append(("Money Out", w["x0"], w["x1"]))
+                    elif t == "money" and nxt == "in" and nxt_w:
+                        anchors.append(("Money In", w["x0"], nxt_w["x1"]))
+                    elif t in ("credit", "deposits"):
+                        anchors.append(("Money In", w["x0"], w["x1"]))
+                    elif t == "amount":
+                        anchors.append(("Amount", w["x0"], w["x1"]))
+                    elif t == "balance":
+                        anchors.append(("Balance", w["x0"], w["x1"]))
+
+                if len(anchors) >= 4:
+                    anchors.sort(key=lambda a: a[1])
+                    num_cols = {"Money Out", "Money In", "Amount", "Balance"}
+                    edges: list[float] = [0.0]
+                    for ai in range(1, len(anchors)):
+                        prev_name, prev_x0, prev_x1 = anchors[ai - 1]
+                        cur_name, cur_x0, _ = anchors[ai]
+                        if cur_name in num_cols and prev_name not in num_cols:
+                            edges.append(cur_x0 - 10.0)
+                        elif cur_name in num_cols and prev_name in num_cols:
+                            edges.append((prev_x1 + cur_x0) / 2.0)
+                        else:
+                            edges.append(cur_x0 - 8.0)
+                    edges.append(float("inf"))
+                    for ai, (name, _, _) in enumerate(anchors):
+                        col_bounds.append((name, edges[ai], edges[ai + 1]))
+                    header_idx = li
+                    break
+
+        if header_idx is None or not col_bounds:
+            continue
+
+        header_names = [name for name, _, _ in col_bounds]
+        narr_col = header_names.index("Particulars") if "Particulars" in header_names else None
+        tbl: list[list[str]] = [header_names]
+
+        for line_words in lines[header_idx + 1 :]:
+            line_words.sort(key=lambda item: item["x0"])
+            buckets = [[] for _ in col_bounds]
+            for w in line_words:
+                cx = (w["x0"] + w["x1"]) / 2.0
+                placed = False
+                for bi, (_, left, right) in enumerate(col_bounds):
+                    if left <= cx < right:
+                        buckets[bi].append(w["text"])
+                        placed = True
+                        break
+                if not placed:
+                    buckets[-1].append(w["text"])
+            row_cells = [" ".join(b).strip() for b in buckets]
+            if not any(row_cells):
+                continue
+
+            joined_low = " ".join(c.lower() for c in row_cells)
+            if set(joined_low.replace(" ", "")) <= {"-"}:
+                continue
+            if any(lbl in joined_low for lbl in _SKIP_LABELS) or joined_low.startswith("note:"):
+                break
+
+            # Merge multi-line wrapped narration into the active transaction row
+            if (
+                not row_cells[0]
+                and narr_col is not None
+                and row_cells[narr_col]
+                and not any(row_cells[i] for i in range(len(row_cells)) if i != narr_col)
+                and len(tbl) > 1
+                and _parse_equity_date(tbl[-1][0]) is not None
+            ):
+                tbl[-1][narr_col] = f"{tbl[-1][narr_col]} {row_cells[narr_col]}".strip()
+                continue
+
+            tbl.append(row_cells)
+
+        if len(tbl) > 1:
+            extracted.append(tbl)
+    return extracted
+
+
+def _rows_from_tables(
+    tables: list[list[list[str]]],
+    holder_phones: set[str],
+) -> list[StatementRow]:
     rows: list[StatementRow] = []
     used_refs: set[str] = set()
     idx = 0
@@ -305,7 +403,6 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
                 amount_cell = _cell_with_marker(cells, col_map.get("amount"))
                 bal = _parse_equity_balance(_cell_with_marker(cells, col_map.get("balance")))
             elif len(cells) >= 6:
-                # Statement of Account 6-col layout: [Date, Value, Particulars, Money Out, Money In, Balance]
                 raw_narr = cells[2]
                 debit = minor(cells[3]) or 0
                 credit = minor(cells[4]) or 0
@@ -318,8 +415,6 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             if not narr or any(lbl in narr.lower() for lbl in _SKIP_LABELS):
                 continue
 
-            # Advance the running balance before any `continue`, so that a row this parser
-            # skips still gives the next row something to compare against.
             bal_before = prev_bal
             if bal is not None:
                 prev_bal = bal
@@ -329,8 +424,6 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
             elif debit > 0:
                 inflow, amt = False, debit
             else:
-                # One signed 'Amount' column (Dr/Cr, a leading sign, or brackets). When the
-                # value carries no direction at all, the balance movement decides.
                 signed = _signed_amount(amount_cell)
                 if signed is not None:
                     amt, inflow = signed
@@ -361,6 +454,21 @@ def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedSta
                 )
             )
             idx += 1
+
+    return rows
+
+
+def parse_equity_pdf(pdf_bytes: bytes, password: str | None = None) -> ParsedStatement:
+    with open_pdf(pdf_bytes, password) as pdf:
+        page1_text = pdf.pages[0].extract_text() or ""
+        if not page1_text.strip():
+            raise StatementParseError("No extractable text found in Equity Bank PDF.")
+        account_id = _extract_account_no(page1_text)
+        holder_phones = extract_holder_phones(page1_text)
+
+        rows = _rows_from_tables(_extract_tables_by_word_coords(pdf), holder_phones)
+        if not rows:
+            rows = _rows_from_tables(_pick_tables(pdf), holder_phones)
 
     if not rows:
         raise StatementParseError("No Equity Bank transactions could be extracted from the PDF.")

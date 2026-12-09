@@ -25,20 +25,22 @@ _TS = (
     r"(?P<d>\d{1,2})[-/](?P<mon>[A-Za-z]{3}|\d{1,2})[-/](?P<y>\d{2,4})"
     r"(?:\s+(?:at\s+)?(?P<h>\d{1,2}):(?P<mi>\d{2})(?::(?P<s>\d{2}))?(?:\s*(?P<ap>AM|PM))?)?"
 )
-_BAL = r"(?:new\s+|avail(?:able)?\s+)?bal(?:ance)?\s*(?:is\s*)?(?:KES|Ksh)\.?\s*(?P<bal>" + AMOUNT + r")"
+_BAL = r"(?:new\s+|avail(?:able)?\s+)?(?:equitel\s+)?bal(?:ance)?\s*(?:is\s*)?(?:KES|Ksh)\.?\s*(?P<bal>" + AMOUNT + r")"
 _REF = r"(?:Ref(?:erence)?|Txn|Receipt)\.?\s*:?\s*(?P<ref>[A-Z0-9]{8,14})"
+_FEE = r"(?:Transaction\s+cost|Charges?|Fee)\s*(?:is\s*)?(?:KES|Ksh)\.?\s*(?P<fee>" + AMOUNT + r")"
+_STOP = r"(?=\s+(?:to\s+(?:a/c|account)|from\s+(?:a/c|account)|on\s+\d|Ref(?:erence)?\.?|Txn|Receipt|(?:new\s+|avail(?:able)?\s+)?(?:equitel\s+)?bal|Transaction\s+cost|Charges?|Fee)|\.|$)"
 
 # --- incoming funds / credit alert --------------------------------------------------------
 _CREDITED = re.compile(
     r"(?:Dear [^,]+,\s*)?"
     r"(?:you have received|your (?:a/c|account)\s*(?P<acct1>[\d*X]+)?\s*has been credited with)\s+"
     r"(?P<cur>KES|Ksh)\.?\s*(?P<amt>" + AMOUNT + r")"
-    r"(?:\s+from\s+(?P<who>.+?))?"
+    r"(?:\s+from\s+(?P<who>.+?)" + _STOP + r")?"
     r"(?:\s+to\s+(?:a/c|account)\s*(?P<acct2>[\d*X]+))?"
     r"(?:\s+" + _TS + r")?"
     r"(?:.*?" + _REF + r")?"
     r"(?:.*?" + _BAL + r")?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 
 # --- outgoing transfer / debit / payment alert --------------------------------------------
@@ -46,12 +48,13 @@ _DEBITED = re.compile(
     r"(?:Dear [^,]+,\s*)?"
     r"(?:you have (?:sent|paid|transferred|withdrawn)|your (?:a/c|account)\s*(?P<acct1>[\d*X]+)?\s*has been debited with)\s+"
     r"(?P<cur>KES|Ksh)\.?\s*(?P<amt>" + AMOUNT + r")"
-    r"(?:\s+(?:to|at)\s+(?P<who>.+?))?"
+    r"(?:\s+(?:to|at)\s+(?P<who>.+?)" + _STOP + r")?"
     r"(?:\s+from\s+(?:a/c|account)\s*(?P<acct2>[\d*X]+))?"
     r"(?:\s+" + _TS + r")?"
     r"(?:.*?" + _REF + r")?"
-    r"(?:.*?" + _BAL + r")?",
-    re.IGNORECASE,
+    r"(?:.*?" + _BAL + r")?"
+    r"(?:.*?" + _FEE + r")?",
+    re.IGNORECASE | re.DOTALL,
 )
 
 # --- card / POS / online payment ----------------------------------------------------------
@@ -61,7 +64,19 @@ _CARD = re.compile(
     r"(?:.*?" + _TS + r")?"
     r"(?:.*?" + _REF + r")?"
     r"(?:.*?" + _BAL + r")?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
+)
+
+# --- Equitel USSD / SIM wallet confirmation format ----------------------------------------
+_EQUITEL_CONFIRMED = re.compile(
+    r"^(?P<ref>[A-Z0-9]{8,14})\s+Confirmed\.\s*"
+    r"(?P<cur>KES|Ksh)\.?\s*(?P<amt>" + AMOUNT + r")\s+"
+    r"(?P<verb>sent to|paid to|received from|withdrawn from)\s+"
+    r"(?P<who>.+?)" + _STOP +
+    r"(?:\s+" + _TS + r")?"
+    r"(?:.*?" + _BAL + r")?"
+    r"(?:.*?" + _FEE + r")?",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -105,6 +120,36 @@ def parse(text: str, received_at: datetime) -> ParseResult:
                 counterparty=m["merchant"].strip(" ."),
                 reference=m.groupdict().get("ref"),
                 balance_after_minor=to_minor(m["bal"]) if m.groupdict().get("bal") else None,
+                occurred_at=occ,
+                date_from_message=from_msg,
+            )
+
+        if m := _EQUITEL_CONFIRMED.search(text.strip()):
+            amount = to_minor(m["amt"])
+            if amount == 0:
+                return Ignored("zero_amount")
+            gd = m.groupdict()
+            occ, from_msg = _parse_ts(m, arrival)
+            verb = gd["verb"].lower()
+            who = (gd.get("who") or "").strip(" .") or None
+            phone_match = re.search(r"\b(0[17]\d{8}|254[17]\d{8})\b", who or "")
+            if "received" in verb:
+                kind = "equity.credited"
+            elif "withdrawn" in verb:
+                kind = "equity.withdrawal"
+            elif "mpesa" in text.lower() or "m-pesa" in text.lower():
+                kind = "equity.mpesa_transfer"
+            else:
+                kind = "equity.debited"
+            return Parsed(
+                kind=kind,
+                provider="equity",
+                amount_minor=amount,
+                reference=gd.get("ref"),
+                counterparty=who,
+                counterparty_ref=mask_phone(phone_match.group(1)) if phone_match else None,
+                balance_after_minor=to_minor(gd["bal"]) if gd.get("bal") else None,
+                fee_minor=to_minor(gd["fee"]) if gd.get("fee") else None,
                 occurred_at=occ,
                 date_from_message=from_msg,
             )
@@ -156,6 +201,7 @@ def parse(text: str, received_at: datetime) -> ParseResult:
                 counterparty_ref=mask_phone(phone_match.group(1)) if phone_match else None,
                 account_suffix=trailing_digits(acct) if acct else None,
                 balance_after_minor=to_minor(gd["bal"]) if gd.get("bal") else None,
+                fee_minor=to_minor(gd["fee"]) if gd.get("fee") else None,
                 occurred_at=occ,
                 date_from_message=from_msg,
             )
