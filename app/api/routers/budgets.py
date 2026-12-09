@@ -1,3 +1,6 @@
+import calendar
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -10,7 +13,15 @@ from app.core.clock import today_nairobi
 from app.core.db import get_db
 from app.services.auth import AuthUser
 from app.services.payroll import calculate_kenya_payroll, get_user_payroll
-from app.services.periods import MONTH_PATTERN, parse_month, whole_month
+from app.services.periods import (
+    DATE_PATTERN,
+    GRANULARITY_PATTERN,
+    MONTH_PATTERN,
+    Period,
+    parse_iso_date,
+    parse_month,
+    whole_month,
+)
 
 router = APIRouter(prefix="/budgets", tags=["budgets"])
 
@@ -28,6 +39,41 @@ class PayrollUpsert(BaseModel):
     hours_per_day: float = Field(8.0, gt=0, le=24)
 
 
+def _scale_minor(monthly_minor: int, granularity: str, anchor: date) -> int:
+    if monthly_minor <= 0 or granularity == "month":
+        return monthly_minor
+    val = Decimal(monthly_minor)
+    if granularity == "year":
+        scaled = val * Decimal(12)
+    elif granularity == "week":
+        scaled = (val * Decimal(12)) / Decimal(52)
+    elif granularity == "day":
+        days_in_month = calendar.monthrange(anchor.year, anchor.month)[1]
+        scaled = val / Decimal(days_in_month)
+    else:
+        scaled = val
+    return int(scaled.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _resolve_budget_period(
+    granularity: str,
+    anchor: date,
+    month: str | None,
+) -> tuple[Period, str]:
+    if granularity == "day":
+        return Period(anchor, anchor), anchor.isoformat()
+    if granularity == "week":
+        week_start = anchor - timedelta(days=anchor.weekday())
+        week_end = week_start + timedelta(days=6)
+        return Period(week_start, week_end), f"{week_start.isoformat()} – {week_end.isoformat()}"
+    if granularity == "year":
+        return Period(date(anchor.year, 1, 1), date(anchor.year, 12, 31)), str(anchor.year)
+    if month:
+        y, m = parse_month(month)
+        return whole_month(y, m), f"{y:04d}-{m:02d}"
+    return whole_month(anchor.year, anchor.month), f"{anchor.year:04d}-{anchor.month:02d}"
+
+
 def _status_for(spent_minor: int, limit_minor: int) -> tuple[str, float]:
     if limit_minor <= 0:
         return "unbudgeted", 0.0
@@ -42,14 +88,28 @@ def _status_for(spent_minor: int, limit_minor: int) -> tuple[str, float]:
 
 @router.get("")
 def list_budgets(
+    granularity: str = Query("month", pattern=GRANULARITY_PATTERN),
+    anchor_date: str | None = Query(None, alias="date", pattern=DATE_PATTERN),
     month: str | None = Query(None, pattern=MONTH_PATTERN),
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
     today = today_nairobi()
-    year, mon = parse_month(month) if month else (today.year, today.month)
-    period = whole_month(year, mon)
-    month_str = f"{year:04d}-{mon:02d}"
+    if anchor_date:
+        anchor = parse_iso_date(anchor_date)
+    elif month:
+        y, m = parse_month(month)
+        anchor = date(y, m, 1)
+    else:
+        anchor = today
+
+    eff_granularity = "month" if granularity == "all" else granularity
+    period, period_label = _resolve_budget_period(
+        eff_granularity,
+        anchor,
+        month if eff_granularity == "month" else None,
+    )
+    month_str = f"{anchor.year:04d}-{anchor.month:02d}"
 
     rows = (
         db.execute(
@@ -101,7 +161,12 @@ def list_budgets(
 
     for r in rows:
         spent = int(r["spent_minor"] or 0)
-        limit_val = int(r["limit_minor"]) if r["limit_minor"] is not None else None
+        monthly_limit_val = int(r["limit_minor"]) if r["limit_minor"] is not None else None
+        limit_val = (
+            _scale_minor(monthly_limit_val, eff_granularity, anchor)
+            if monthly_limit_val is not None
+            else None
+        )
         status_label, pct = _status_for(spent, limit_val or 0)
 
         if limit_val is not None:
@@ -127,6 +192,7 @@ def list_budgets(
                 "category_id": str(r["category_id"]),
                 "category_name": r["category_name"],
                 "budget_id": str(r["budget_id"]) if r["budget_id"] else None,
+                "monthly_limit_minor": monthly_limit_val,
                 "limit_minor": limit_val,
                 "spent_minor": spent,
                 "remaining_minor": remaining,
@@ -136,6 +202,9 @@ def list_budgets(
         )
 
     return {
+        "granularity": eff_granularity,
+        "period_label": period_label,
+        "period": period.as_json(),
         "month": month_str,
         "period_start": period.start.isoformat(),
         "period_end": period.end.isoformat(),
