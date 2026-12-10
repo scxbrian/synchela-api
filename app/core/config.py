@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     apple_redirect_uri: str = ""
     frontend_url: str = ""
 
+    # Outgoing email (verification codes). Any SMTP provider; port 465 uses SSL, others STARTTLS.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    mail_from: str = ""  # e.g. "SyncHela <hello@synchela.co.ke>"; defaults to smtp_user
+
     # Payments are stubbed until a provider (Daraja, Paystack, Pesapal) is chosen. While the
     # stub is on, POST /api/billing/payments/{id}/confirm marks a checkout paid with no money
     # moving. None = on in development, off in production; set BILLING_STUB_ENABLED=true to

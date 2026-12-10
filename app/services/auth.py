@@ -59,7 +59,7 @@ def get_profile(db: Any, user_id: UUID) -> dict[str, Any]:
     row = db.execute(
         text(
             "SELECT id, email, display_name, avatar_url, password_hash IS NOT NULL AS has_password,"
-            " onboarding_goal, onboarding_completed_at, heard_from FROM users WHERE id = :u"
+            " onboarding_goal, onboarding_completed_at, heard_from, email_verified_at FROM users WHERE id = :u"
         ),
         {"u": user_id},
     ).one()
@@ -69,6 +69,7 @@ def get_profile(db: Any, user_id: UUID) -> dict[str, Any]:
         "display_name": row.display_name,
         "avatar_url": row.avatar_url,
         "has_password": bool(row.has_password),
+        "email_verified": row.email_verified_at is not None,
         "onboarding": {
             "goal": row.onboarding_goal,
             "completed": row.onboarding_completed_at is not None,
@@ -345,6 +346,7 @@ def get_or_create_oauth_user(
         if not user_row.is_active:
             raise Unauthorized("Account is inactive.")
         user_id = user_row.id
+        _claim_by_verified_email(db, user_id)
         resolved_email = user_row.email
         resolved_name = user_row.display_name
     else:
@@ -352,10 +354,10 @@ def get_or_create_oauth_user(
         resolved_name = (display_name or "").strip() or (resolved_email.split("@")[0].replace(".", " ").title())
         user_id = db.execute(
             text(
-                "INSERT INTO users (email, display_name, password_hash)"
-                " VALUES (:e, :n, NULL) RETURNING id"
+                "INSERT INTO users (email, display_name, password_hash, email_verified_at)"
+                " VALUES (:e, :n, NULL, CASE WHEN :verified THEN now() END) RETURNING id"
             ),
-            {"e": resolved_email, "n": resolved_name},
+            {"e": resolved_email, "n": resolved_name, "verified": norm_email is not None},
         ).scalar_one()
         chart.seed_default_categories(db, user_id)
 
@@ -368,6 +370,31 @@ def get_or_create_oauth_user(
         {"u": user_id, "p": provider, "s": clean_sub, "e": norm_email},
     )
     return AuthUser(user_id, resolved_email, resolved_name)
+def _claim_by_verified_email(db: Any, user_id: UUID) -> None:
+    """Google or Apple just proved this person owns the account's email.
+
+    If the account was made with a password and its email was never verified, that password
+    may belong to someone else who signed up with this address first. It is removed and every
+    session and device is signed out, so only the real owner keeps access; they can set a new
+    password later. Callers pass an email only when the provider has verified it.
+    """
+    row = db.execute(
+        text("SELECT email_verified_at, password_hash IS NOT NULL AS has_password FROM users WHERE id = :u"),
+        {"u": user_id},
+    ).one()
+    if row.email_verified_at is None and row.has_password:
+        db.execute(text("UPDATE users SET password_hash = NULL WHERE id = :u"), {"u": user_id})
+        revoke_all_sessions(db, user_id)
+        db.execute(
+            text("UPDATE api_tokens SET revoked_at = now() WHERE user_id = :u AND revoked_at IS NULL"),
+            {"u": user_id},
+        )
+    db.execute(
+        text("UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) WHERE id = :u"),
+        {"u": user_id},
+    )
+
+
 # ---- API tokens (for the phone's SMS forwarder) -------------------------------------------
 def create_api_token(db: Any, user_id: UUID, name: str, scope: str = "ingest") -> str:
     """Returns the token. This is the only time it exists in readable form."""

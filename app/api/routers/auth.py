@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,7 +22,7 @@ from app.schemas.auth import (
     RegisterIn,
     TokenCreateIn,
 )
-from app.services import auth, ledger_writes
+from app.services import auth, email_verify, ledger_writes
 from app.services.auth import AuthUser
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -39,7 +40,13 @@ def _user_body(db: Session, user: AuthUser, token: str | None = None) -> dict:
     status_code=201,
     dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("auth_register", 5, 300))],
 )
-def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
+def register(
+    body: RegisterIn,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict:
     try:
         user_id = auth.create_user(db, body.email, body.display_name, body.password)
     except ValueError as exc:
@@ -51,7 +58,10 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
     mobile_token = None
     if body.device_name:
         mobile_token = auth.create_api_token(db, user_id, body.device_name.strip(), scope="mobile")
+    pending = email_verify.issue(db, user_id)
     db.commit()
+    if pending:
+        background.add_task(email_verify.deliver, *pending)
 
     user, session_token = auth.login(db, body.email, body.password, request.headers.get("user-agent", ""))
     set_session_cookie(response, session_token)
@@ -188,3 +198,38 @@ def revoke_token(
         raise NotFound("Token not found.")
     db.commit()
     return {"ok": True}
+
+# ---- email verification -------------------------------------------------------------------
+class VerifyEmailIn(BaseModel):
+    code: str = Field(min_length=4, max_length=12)
+
+
+@router.post(
+    "/email/send-code",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("email_code", 6, 3600))],
+)
+def send_email_code(background: BackgroundTasks, user: AuthUser = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    """Emails a new 6-digit code to the signed-in person's address."""
+    try:
+        pending = email_verify.issue(db, user.id)
+    except email_verify.CodeError as exc:
+        raise AppError(str(exc)) from exc
+    db.commit()
+    if pending is None:
+        return {"ok": True, "already_verified": True}
+    background.add_task(email_verify.deliver, *pending)
+    return {"ok": True, "already_verified": False, "expires_in_minutes": email_verify.CODE_MINUTES}
+
+
+@router.post(
+    "/email/verify",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("email_verify", 15, 600))],
+)
+def verify_email(body: VerifyEmailIn, user: AuthUser = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    try:
+        email_verify.check(db, user.id, body.code)
+    except email_verify.CodeError as exc:
+        db.commit()  # keep the wrong-guess count
+        raise AppError(str(exc)) from exc
+    db.commit()
+    return _user_body(db, user)
