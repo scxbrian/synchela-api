@@ -22,7 +22,7 @@ from app.schemas.auth import (
     RegisterIn,
     TokenCreateIn,
 )
-from app.services import auth, email_verify, ledger_writes
+from app.services import auth, email_verify, ledger_writes, password_reset
 from app.services.auth import AuthUser
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -233,3 +233,44 @@ def verify_email(body: VerifyEmailIn, user: AuthUser = Depends(current_user), db
         raise AppError(str(exc)) from exc
     db.commit()
     return _user_body(db, user)
+
+
+# ---- forgot password ------------------------------------------------------------------------
+class ForgotPasswordIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetPasswordIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=4, max_length=12)
+    new_password: str = Field(min_length=1, max_length=256)
+
+
+@router.post(
+    "/password/forgot",
+    dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("password_forgot", 5, 900))],
+)
+def forgot_password(body: ForgotPasswordIn, background: BackgroundTasks, db: Session = Depends(get_db)) -> dict:
+    """Always the same answer, whether or not the email has an account."""
+    pending = password_reset.request(db, body.email)
+    db.commit()
+    if pending:
+        background.add_task(password_reset.deliver, *pending)
+    return {"ok": True, "expires_in_minutes": password_reset.CODE_MINUTES}
+
+
+@router.post(
+    "/password/reset",
+    dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("password_reset", 10, 900))],
+)
+def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db)) -> dict:
+    """Sets the new password and signs out everywhere; the caller then logs in with it."""
+    try:
+        password_reset.reset(db, body.email, body.code, body.new_password)
+    except password_reset.ResetError as exc:
+        db.commit()  # keep the wrong-guess count
+        raise AppError(str(exc)) from exc
+    except ValueError as exc:  # the new password broke a rule
+        raise AppError(str(exc)) from exc
+    db.commit()
+    return {"ok": True}
