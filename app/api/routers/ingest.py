@@ -1,4 +1,5 @@
 import logging
+from dataclasses import asdict
 from datetime import UTC, datetime
 from threading import Lock
 from uuid import UUID, uuid4
@@ -225,6 +226,7 @@ def parse_receipt(
 ) -> dict:
     plans.require_pro(db, user.id, "Receipt scanning")
     try:
-        return parse_receipt_payload(qr_text=body.qr_text, raw_text=body.raw_text)
+        # asdict: a dataclass against the `-> dict` annotation failed response validation (500).
+        return asdict(parse_receipt_payload(qr_text=body.qr_text, raw_text=body.raw_text))
     except ValueError as exc:
         raise AppError(str(exc)) from exc
