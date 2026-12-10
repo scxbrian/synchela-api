@@ -43,7 +43,7 @@ def create_user(db: Any, email: str, display_name: str, password: str) -> UUID:
         raise ValueError("Enter a valid email address.")
     if not display_name.strip():
         raise ValueError("Enter a name.")
-    security.validate_password(password, email)
+    security.validate_password(password, email, display_name)
     user_id = db.execute(
         text("INSERT INTO users (email, display_name, password_hash) VALUES (:e, :n, :h) RETURNING id"),
         {"e": email, "n": display_name.strip(), "h": security.hash_password(password)},

@@ -215,22 +215,6 @@ def test_frontend_redirect_builds_the_target(env, frontend_url, path, expected):
     assert oauth_pin._frontend_redirect(path) == expected
 
 
-# ---- unverified JWT decoding -------------------------------------------------------------
-def test_an_id_token_payload_is_decoded_without_its_signature(env):
-    env()
-    claims = {"sub": "apple-sub", "email": "someone@privaterelay.appleid.com"}
-    body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
-    assert oauth_pin._decode_jwt_payload_unverified(f"header.{body}.signature") == claims
-
-
-@pytest.mark.parametrize("token", ["", "only.two", "a.b.c.d"])
-def test_a_token_without_three_parts_is_rejected(env, token):
-    env()
-    with pytest.raises(Unauthorized, match="Invalid ID token"):
-        oauth_pin._decode_jwt_payload_unverified(token)
-
-
-# ---- starting the flow -------------------------------------------------------------------
 def test_an_unknown_provider_is_refused(plain_client):
     response = plain_client().get("/api/auth/oauth/facebook/start")
     assert response.status_code == 400

@@ -19,7 +19,7 @@ from app.schemas.ledger import (
     RecategoriseIn,
     TransactionMetaIn,
 )
-from app.services import categorizer, chart, ledger_view, ledger_writes, plans, reconcile
+from app.services import autolearn, categorizer, chart, ledger_view, ledger_writes, plans, reconcile
 from app.services.auth import AuthUser
 from app.services.ledger_writes import LedgerWriteError, NotFoundError
 
@@ -290,8 +290,10 @@ def bulk_assign_category_entries(
         category_id,
         body.transaction_ids,
     )
+    # The look-alikes of what was just filed, of any age, follow it (see services/autolearn).
+    learned = autolearn.sweep(db, user.id, category_id, body.transaction_ids)
     db.commit()
-    return {"ok": True, "updated": updated}
+    return {"ok": True, "updated": updated, "similar_moved": learned["moved"], "rules_saved": learned["rules"]}
 
 @router.delete("/accounts/{account_id}", dependencies=[Depends(require_allowed_origin)])
 def archive_account(

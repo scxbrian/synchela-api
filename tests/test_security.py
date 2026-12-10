@@ -50,8 +50,31 @@ def test_weak_passwords_are_refused(password, email, fragment):
         security.validate_password(password, email)
 
 
-def test_length_not_complexity_is_what_counts():
-    security.validate_password("alllowercasebutlong")  # does not raise
+def test_a_long_mixed_password_passes():
+    security.validate_password("harbour-mango-7-lantern", "brian@example.com", "Brian Kennedy")
+
+
+@pytest.mark.parametrize(
+    ("password", "email", "name", "fragment"),
+    [
+        ("alllowercasebutlong", None, None, "number or symbol"),
+        ("123456789012345", None, None, "number or symbol"),
+        ("Password2026!", None, None, "too common"),
+        ("Qwertyuiop123", None, None, "too common"),
+        ("Synchela#2026", None, None, "too common"),
+        ("aaaaaaaaaaa1", None, None, "repeats"),
+        ("abcd1234567890", None, None, "too common"),
+        ("brianrocks2026!", "brian.k@example.com", None, None),
+        ("kennedyrocks2026!", "b@example.com", "Brian Kennedy", "your name"),
+        ("myemail-brian.k-99", "brian.k@example.com", None, "email"),
+    ],
+)
+def test_easy_to_guess_passwords_are_refused(password, email, name, fragment):
+    if fragment is None:
+        security.validate_password(password, email, name)  # "brian" alone is shorter than the email name
+        return
+    with pytest.raises(ValueError, match=fragment):
+        security.validate_password(password, email, name)
 
 
 def test_tokens_are_long_unique_and_prefixable():

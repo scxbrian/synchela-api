@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = ""
     apple_client_id: str = ""
+    # The iOS app's bundle id: the audience of ID tokens from native Sign in with Apple.
+    apple_bundle_id: str = ""
+    # More Google client ids whose ID tokens we accept (e.g. the iOS client), comma-separated.
+    # The Android app asks for tokens addressed to google_client_id, so it needs nothing here.
+    google_extra_client_ids: str = ""
     apple_team_id: str = ""
     apple_key_id: str = ""
     apple_private_key: str = ""

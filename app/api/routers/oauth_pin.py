@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_user, require_allowed_origin, set_session_cookie
-from app.core import security
+from app.api.deps import current_user, require_allowed_origin, require_allowed_origin_or_native, set_session_cookie
+from app.core import idtoken, security
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import AppError, Unauthorized
@@ -127,20 +127,6 @@ def _exchange_google_code(code: str, redirect_uri: str) -> dict:
     if not isinstance(info, dict):
         raise Unauthorized("Invalid Google userinfo response.")
     return info
-
-
-def _decode_jwt_payload_unverified(jwt_token: str) -> dict:
-    parts = jwt_token.split(".")
-    if len(parts) != 3:
-        raise Unauthorized("Invalid ID token.")
-    padded = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise Unauthorized("Invalid ID token payload.") from exc
-    if not isinstance(payload, dict):
-        raise Unauthorized("Invalid ID token payload.")
-    return payload
 
 
 @router.get("/auth/oauth/{provider}/start", dependencies=[Depends(rate_limit("oauth_start", 20, 60))])
@@ -252,13 +238,14 @@ async def oauth_callback(
         email = info.get("email")
         name = info.get("name")
     else:
-        # Apple Sign-In: decode id_token claims; note production should also verify signature against
-        # Apple's JWKS keys and client_secret JWT on token exchange.
-        if not id_token and not code:
-            raise Unauthorized("Missing Apple identity token or code.")
-        claims = _decode_jwt_payload_unverified(id_token) if id_token else {}
-        sub = str(claims.get("sub") or code or "")
-        email = claims.get("email")
+        # Apple posts an id_token. It is trusted only after its signature, issuer, audience and
+        # expiry check out (idtoken.verify): an unchecked payload would let anyone claim any
+        # email and be signed in to that account.
+        if not id_token:
+            raise Unauthorized("Missing Apple identity token.")
+        claims = idtoken.verify("apple", id_token, [get_settings().apple_client_id])
+        sub = str(claims["sub"])
+        email = claims.get("email") if idtoken.email_is_verified(claims) else None
         name = form_user_name
 
     user = auth.get_or_create_oauth_user(db, provider, sub, email, name)
@@ -280,6 +267,45 @@ async def oauth_callback(
     set_session_cookie(resp, session_token)
     db.commit()
     return resp
+
+
+class NativeSignInIn(BaseModel):
+    id_token: str = Field(min_length=20, max_length=8192)
+    device_name: str = Field(min_length=1, max_length=80)
+    # Apple sends the name only on the very first sign-in, to the app, not in the token.
+    display_name: str | None = Field(default=None, max_length=120)
+
+
+@router.post(
+    "/auth/oauth/{provider}/native",
+    dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("oauth_native", 10, 60))],
+)
+def oauth_native(provider: str, body: NativeSignInIn, db: Session = Depends(get_db)) -> dict:
+    """Sign in from the app with an ID token from the phone's own Google or Apple sign-in.
+
+    Returns the same {user, token} as POST /auth/login with a device_name: a device token,
+    not a browser session.
+    """
+    s = get_settings()
+    if provider == "google":
+        audiences = [s.google_client_id, *[c.strip() for c in s.google_extra_client_ids.split(",")]]
+    elif provider == "apple":
+        audiences = [s.apple_bundle_id, s.apple_client_id]
+    else:
+        raise AppError("Unsupported sign-in provider.")
+    claims = idtoken.verify(provider, body.id_token, audiences)
+    verified = idtoken.email_is_verified(claims)
+    if provider == "google" and not verified:
+        raise Unauthorized("Google account email is not verified.")
+    email = claims.get("email") if verified else None
+    name = claims.get("name") or body.display_name
+    try:
+        user = auth.get_or_create_oauth_user(db, provider, str(claims["sub"]), email, name)
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+    token = auth.create_api_token(db, user.id, body.device_name.strip(), scope="mobile")
+    db.commit()
+    return {"user": auth.get_profile(db, user.id), "token": token}
 
 
 @router.post("/auth/pin/set", dependencies=[Depends(require_allowed_origin), Depends(rate_limit("pin_set", 10, 60))])
