@@ -1,0 +1,82 @@
+SyncHela API: admin commands
+============================
+
+Run these on the server from the synchela-api folder. Without Docker, drop the
+"docker compose exec api" part and run "python -m app.cli ..." directly.
+
+
+DEPLOY / DATABASE
+-----------------
+Apply migrations after every deploy (should report the latest, currently 0013):
+  docker compose exec api alembic upgrade head
+  docker compose exec api alembic current
+
+Back up the database before risky changes:
+  docker compose exec db pg_dump -U <POSTGRES_USER> <POSTGRES_DB> > backup-$(date +%F).sql
+
+
+PRO FOREVER OFFERS (Founding member, promos)
+--------------------------------------------
+Forever is only on sale while an offer is running. One offer at a time.
+
+See the running offer and past ones (sold / held / left):
+  docker compose exec api python -m app.cli lifetime-offer status
+
+Start an offer (stops any running one; spots count from zero):
+  docker compose exec api python -m app.cli lifetime-offer start --label "Founding member" --spots 500
+  docker compose exec api python -m app.cli lifetime-offer start --label "Easter promo" --spots 100 --price 8000 --until 2027-04-06
+  docker compose exec api python -m app.cli lifetime-offer start --label "Weekend deal" --spots 50 --days 3
+
+  --price   whole KES (default 10500)
+  --until   last day, YYYY-MM-DD, Nairobi time
+  --days    runs this many days from now
+
+Change the running offer:
+  docker compose exec api python -m app.cli lifetime-offer update --spots 300
+  docker compose exec api python -m app.cli lifetime-offer update --price 9500
+  docker compose exec api python -m app.cli lifetime-offer update --label "Founding member, last call"
+  docker compose exec api python -m app.cli lifetime-offer update --until 2027-03-31
+  docker compose exec api python -m app.cli lifetime-offer update --days 7
+  docker compose exec api python -m app.cli lifetime-offer update --no-end
+
+Take Forever off sale (buyers keep Pro for life):
+  docker compose exec api python -m app.cli lifetime-offer stop
+
+
+WHERE USERS HEARD ABOUT SYNCHELA
+--------------------------------
+Sign-ups per source (Friend, TikTok, AI, ...), with how many paid or bought Forever:
+  docker compose exec api python -m app.cli signups-by-source
+  docker compose exec api python -m app.cli signups-by-source --days 7
+  docker compose exec api python -m app.cli signups-by-source --days 90 --details
+
+  --details also lists what people typed (which AI tool, which friend, "Other").
+
+
+BILLING STUB (testing only)
+---------------------------
+Payments are stubbed until a provider is chosen. To let test users "pay" on a
+production server, set this in the API's environment and restart:
+  BILLING_STUB_ENABLED=true
+Remove it (or set false) before real users arrive.
+
+Put a test user back on the 30-day trial (psql):
+  UPDATE users SET trial_ends_at = now() + interval '30 days', plan_tier = 'free' WHERE email = 'user@example.com';
+
+End a test user's trial (to test Free):
+  UPDATE users SET trial_ends_at = now() - interval '1 day', plan_tier = 'free' WHERE email = 'user@example.com';
+
+
+USERS AND TOKENS
+----------------
+  docker compose exec api python -m app.cli list-users
+  docker compose exec api python -m app.cli create-user --email user@example.com --name "Name"
+  docker compose exec api python -m app.cli reset-password --email user@example.com
+  docker compose exec api python -m app.cli create-token --email user@example.com --name "Pixel 8"
+  docker compose exec api python -m app.cli revoke-token --email user@example.com --name "Pixel 8"
+
+
+BANK / MMF REQUESTS
+-------------------
+  docker compose exec api python -m app.cli list-provider-requests
+  docker compose exec api python -m app.cli purge-provider-request --id <request-uuid>

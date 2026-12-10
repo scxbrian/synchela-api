@@ -19,7 +19,7 @@ from app.schemas.ledger import (
     RecategoriseIn,
     TransactionMetaIn,
 )
-from app.services import categorizer, chart, ledger_view, ledger_writes, reconcile
+from app.services import categorizer, chart, ledger_view, ledger_writes, plans, reconcile
 from app.services.auth import AuthUser
 from app.services.ledger_writes import LedgerWriteError, NotFoundError
 
@@ -328,6 +328,7 @@ def create_or_update_rule(
     if cat.kind != "expense":
         raise AppError("Rules currently support expense categories.")
 
+    plans.check_rule_quota(db, user.id, body.match_type, body.match_value)
     try:
         categorizer.save_rule(
             db,

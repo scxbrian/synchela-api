@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routers import auth, budgets, health, ingest, ledger, oauth_pin, overview
+from app.api.routers import auth, billing, budgets, health, ingest, ledger, oauth_pin, overview
 from app.core.config import get_settings
 from app.core.errors import install_error_handlers
 from app.core.middleware import ApiHeadersMiddleware
@@ -41,6 +41,7 @@ def create_app() -> FastAPI:
     app.include_router(overview.router, prefix="/api")
     app.include_router(ledger.router, prefix="/api")
     app.include_router(budgets.router, prefix="/api")
+    app.include_router(billing.router, prefix="/api")
     return app
 
 

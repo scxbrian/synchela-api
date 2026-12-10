@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_user, require_allowed_origin
 from app.core.clock import today_nairobi
 from app.core.db import get_db
+from app.services import plans
 from app.services.auth import AuthUser
 from app.services.payroll import calculate_kenya_payroll, get_user_payroll
 from app.services.periods import (
@@ -213,7 +214,8 @@ def list_budgets(
         "total_remaining_minor": total_budget_minor - total_spent_minor,
         "alerts": alerts,
         "budgets": items,
-        "payroll": get_user_payroll(db, user.id),
+        "payroll": plans.payroll_for(db, user.id),
+        "limits": {"budgets": plans.budget_usage(db, user.id)},
     }
 
 
@@ -222,6 +224,7 @@ def get_payroll(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    plans.require_pro(db, user.id, "The salary and PAYE calculator")
     return get_user_payroll(db, user.id)
 
 
@@ -231,6 +234,7 @@ def upsert_payroll(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    plans.require_pro(db, user.id, "The salary and PAYE calculator")
     db.execute(
         text(
             """
@@ -326,6 +330,7 @@ def upsert_budget(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Budgets can only be set on expense categories.",
         )
+    plans.check_budget_quota(db, user.id, category_id)
 
     row = (
         db.execute(

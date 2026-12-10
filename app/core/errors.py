@@ -42,6 +42,12 @@ class WrongPassword(AppError):
     status_code, code = 403, "wrong_password"
 
 
+class PlanRequired(AppError):
+    """A Pro feature on a Free account. Clients open the plan sheet on this code."""
+
+    status_code, code = 402, "plan_required"
+
+
 class Conflict(AppError):
     status_code, code = 409, "conflict"
 

@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     apple_redirect_uri: str = ""
     frontend_url: str = ""
 
+    # Payments are stubbed until a provider (Daraja, Paystack, Pesapal) is chosen. While the
+    # stub is on, POST /api/billing/payments/{id}/confirm marks a checkout paid with no money
+    # moving. None = on in development, off in production; set BILLING_STUB_ENABLED=true to
+    # test the paywall on a server that only has test users.
+    billing_stub_enabled: bool | None = None
+
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
@@ -50,6 +56,10 @@ class Settings(BaseSettings):
     @property
     def app_origin_list(self) -> list[str]:
         return _split(self.app_origins)
+
+    @property
+    def billing_stub_active(self) -> bool:
+        return (not self.is_production) if self.billing_stub_enabled is None else self.billing_stub_enabled
 
     @property
     def use_secure_cookies(self) -> bool:

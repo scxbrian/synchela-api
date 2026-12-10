@@ -23,6 +23,14 @@ class TokenCreateIn(BaseModel):
 class ProfileUpdateIn(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=120)
     avatar_url: str | None = Field(default=None, max_length=200_000)
+    onboarding_goal: Literal["fees", "budget", "salary", "overview"] | None = None
+    onboarding_completed: bool | None = None
+    # Where they heard about SyncHela. Saved once: later answers are ignored.
+    heard_from: Literal[
+        "friend", "tiktok", "instagram", "x", "facebook", "whatsapp",
+        "youtube", "google", "app_store", "ai", "other",
+    ] | None = None
+    heard_from_detail: str | None = Field(default=None, max_length=120)
 
 
 class ChangePasswordIn(BaseModel):

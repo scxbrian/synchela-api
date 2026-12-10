@@ -7,10 +7,9 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_user
 from app.core.clock import today_nairobi
 from app.core.db import get_db
-from app.services import chart, ledger_view, reconcile
+from app.services import chart, ledger_view, plans, reconcile
 from app.services.auth import AuthUser
 from app.services.overview import build_overview
-from app.services.payroll import get_user_payroll
 from app.services.periods import (
     DATE_PATTERN,
     GRANULARITY_PATTERN,
@@ -63,7 +62,7 @@ def overview(
     else:
         anchor = today
     payload = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
-    payload["payroll"] = get_user_payroll(db, user.id)
+    payload["payroll"] = plans.payroll_for(db, user.id)
     return payload
 
 
@@ -157,6 +156,10 @@ def insights(
     else:
         anchor = today
 
+    # Free shows the current month's summary; other periods and ranges are Pro.
+    if not (granularity == "month" and (anchor.year, anchor.month) == (today.year, today.month)):
+        plans.require_pro(db, user.id, "Insights for other periods")
+
     ov = build_overview(db, user.id, today, granularity=granularity, anchor=anchor)
     is_all = granularity == "all"
     period = (
@@ -180,6 +183,7 @@ def reconciliation_status(
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    plans.require_pro(db, user.id, "Balance reconciliation")
     reports = []
     for provider in chart.PROVIDER_ACCOUNTS:
         rep = reconcile.reconcile_provider(db, user.id, provider, apply_opening=apply_opening)

@@ -58,8 +58,8 @@ def get_profile(db: Any, user_id: UUID) -> dict[str, Any]:
     """The user object every auth response returns."""
     row = db.execute(
         text(
-            "SELECT id, email, display_name, avatar_url, password_hash IS NOT NULL AS has_password"
-            " FROM users WHERE id = :u"
+            "SELECT id, email, display_name, avatar_url, password_hash IS NOT NULL AS has_password,"
+            " onboarding_goal, onboarding_completed_at, heard_from FROM users WHERE id = :u"
         ),
         {"u": user_id},
     ).one()
@@ -69,6 +69,11 @@ def get_profile(db: Any, user_id: UUID) -> dict[str, Any]:
         "display_name": row.display_name,
         "avatar_url": row.avatar_url,
         "has_password": bool(row.has_password),
+        "onboarding": {
+            "goal": row.onboarding_goal,
+            "completed": row.onboarding_completed_at is not None,
+            "heard_from": row.heard_from,
+        },
     }
 
 
@@ -92,6 +97,18 @@ def update_profile(db: Any, user_id: UUID, fields: dict[str, Any]) -> None:
                 raise ValueError("That photo is too large. Choose a smaller one.")
         sets.append("avatar_url = :a")
         params["a"] = url or None
+    if "onboarding_goal" in fields:
+        sets.append("onboarding_goal = :g")
+        params["g"] = fields["onboarding_goal"]
+    if fields.get("heard_from"):
+        # First answer wins, so attribution reflects sign-up, not a later edit.
+        detail = (fields.get("heard_from_detail") or "").strip() or None
+        sets.append("heard_from = COALESCE(heard_from, :hf)")
+        sets.append("heard_from_detail = CASE WHEN heard_from IS NULL THEN :hfd ELSE heard_from_detail END")
+        params["hf"] = fields["heard_from"]
+        params["hfd"] = detail
+    if fields.get("onboarding_completed") is True:
+        sets.append("onboarding_completed_at = COALESCE(onboarding_completed_at, now())")
     if sets:
         db.execute(text(f"UPDATE users SET {', '.join(sets)} WHERE id = :u"), params)
 

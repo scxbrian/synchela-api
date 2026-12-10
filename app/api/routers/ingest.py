@@ -12,6 +12,7 @@ from app.core.db import get_db, get_sessionmaker
 from app.core.errors import AppError
 from app.core.ratelimit import rate_limit
 from app.schemas.ingest import SmsIn
+from app.services import plans
 from app.services.auth import AuthUser
 from app.services.intake import ingest_sms
 from app.services.receipt_parser import parse_receipt_payload
@@ -62,6 +63,7 @@ def _run_statement_job(
                 account_id=account_id,
                 on_progress=on_progress,
             )
+            plans.record_statement_import(db, user_id, summary.provider, summary.imported)
             db.commit()
             with _JOBS_LOCK:
                 if job_id in _IMPORT_JOBS:
@@ -136,7 +138,9 @@ async def import_statement(
     password: str | None = Form(default=None),
     account_id: UUID | None = Form(default=None),
     user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
 ) -> dict:
+    plans.check_statement_quota(db, user.id)
     pdf_bytes = await file.read()
     if not pdf_bytes:
         raise AppError("Uploaded PDF is empty.")
@@ -216,7 +220,10 @@ async def request_provider(
     "/import/receipt",
     dependencies=[Depends(require_allowed_origin), Depends(rate_limit("import_receipt", 30, 60))],
 )
-def parse_receipt(body: ReceiptParseIn, user: AuthUser = Depends(current_user)) -> dict:
+def parse_receipt(
+    body: ReceiptParseIn, user: AuthUser = Depends(current_user), db: Session = Depends(get_db)
+) -> dict:
+    plans.require_pro(db, user.id, "Receipt scanning")
     try:
         return parse_receipt_payload(qr_text=body.qr_text, raw_text=body.raw_text)
     except ValueError as exc:
