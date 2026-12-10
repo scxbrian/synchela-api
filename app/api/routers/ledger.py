@@ -1,7 +1,7 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from app.schemas.ledger import (
     AccountCreateIn,
     AccountUpdateIn,
     BulkAssignCategoryIn,
+    LedgerResetIn,
     ManualTransactionIn,
     RecategoriseIn,
     TransactionMetaIn,
@@ -37,6 +38,7 @@ def _run_write(fn, *args, **kwargs):
 @router.post("/transactions", status_code=201, dependencies=[Depends(require_allowed_origin)])
 def create_transaction(
     body: ManualTransactionIn,
+    response: Response,
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -53,8 +55,11 @@ def create_transaction(
         to_account_id=body.to_account_id,
         fee_minor=body.fee_minor,
         note=body.note,
+        client_key=body.client_key,
     )
     db.commit()
+    if tx.pop("replayed", False):
+        response.status_code = 200  # an outbox replay: nothing new was created
     return {"transaction": tx}
 
 
@@ -83,7 +88,8 @@ def update_transaction(
         user.id,
         transaction_id,
         title=body.title if "title" in fields else None,
-        note=body.note if "note" in fields else None,
+        # An explicit null clears the note; the service treats "" as "clear" and None as "keep".
+        note=(body.note or "") if "note" in fields else None,
         exclude_from_totals=body.exclude_from_totals if "exclude_from_totals" in fields else None,
     )
     db.commit()
@@ -417,3 +423,15 @@ def create_or_update_rule(
         "category_id": str(body.category_account_id),
         "updated_existing_entries": updated_entries,
     }
+
+@router.post("/ledger/reset", dependencies=[Depends(require_allowed_origin)])
+def reset_ledger(
+    body: LedgerResetIn,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Clears the ledger. keep_structure (default true) keeps wallets, categories, rules,
+    budgets and payroll; false starts over from the default categories."""
+    ledger_writes.reset_ledger(db, user.id, keep_structure=body.keep_structure)
+    db.commit()
+    return {"ok": True, "keep_structure": body.keep_structure}

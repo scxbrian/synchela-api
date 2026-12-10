@@ -19,3 +19,19 @@ class RegisterIn(BaseModel):
 class TokenCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     scope: Literal["mobile", "ingest"] = "mobile"
+
+class ProfileUpdateIn(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    avatar_url: str | None = Field(default=None, max_length=200_000)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=1, max_length=256)
+
+
+class DeleteAccountIn(BaseModel):
+    """Password accounts send `password`; Google-only accounts send `confirm_email`."""
+
+    password: str | None = Field(default=None, max_length=256)
+    confirm_email: str | None = Field(default=None, max_length=254)

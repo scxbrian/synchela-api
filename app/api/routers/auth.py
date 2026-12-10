@@ -2,20 +2,33 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import clear_session_cookie, current_user, require_allowed_origin, set_session_cookie
+from app.api.deps import (
+    clear_session_cookie,
+    current_user,
+    require_allowed_origin,
+    require_allowed_origin_or_native,
+    set_session_cookie,
+)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import AppError, Conflict, NotFound
 from app.core.ratelimit import rate_limit
-from app.schemas.auth import LoginIn, RegisterIn, TokenCreateIn
+from app.schemas.auth import (
+    ChangePasswordIn,
+    DeleteAccountIn,
+    LoginIn,
+    ProfileUpdateIn,
+    RegisterIn,
+    TokenCreateIn,
+)
 from app.services import auth, ledger_writes
 from app.services.auth import AuthUser
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def _user_body(user: AuthUser, token: str | None = None) -> dict:
-    body: dict = {"user": {"id": str(user.id), "email": user.email, "display_name": user.display_name}}
+def _user_body(db: Session, user: AuthUser, token: str | None = None) -> dict:
+    body: dict = {"user": auth.get_profile(db, user.id)}
     if token is not None:
         body["token"] = token
     return body
@@ -24,7 +37,7 @@ def _user_body(user: AuthUser, token: str | None = None) -> dict:
 @router.post(
     "/register",
     status_code=201,
-    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("auth_register", 5, 300))],
+    dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("auth_register", 5, 300))],
 )
 def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     try:
@@ -42,12 +55,12 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
 
     user, session_token = auth.login(db, body.email, body.password, request.headers.get("user-agent", ""))
     set_session_cookie(response, session_token)
-    return _user_body(user, mobile_token)
+    return _user_body(db, user, mobile_token)
 
 
 @router.post(
     "/login",
-    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("auth_login", 10, 60))],
+    dependencies=[Depends(require_allowed_origin_or_native), Depends(rate_limit("auth_login", 10, 60))],
 )
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     user, session_token = auth.login(db, body.email, body.password, request.headers.get("user-agent", ""))
@@ -56,7 +69,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         mobile_token = auth.create_api_token(db, user.id, body.device_name.strip(), scope="mobile")
         db.commit()
     set_session_cookie(response, session_token)
-    return _user_body(user, mobile_token)
+    return _user_body(db, user, mobile_token)
 
 @router.post("/logout", dependencies=[Depends(require_allowed_origin)])
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
@@ -69,20 +82,86 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
 
 
 @router.get("/me")
-def me(user: AuthUser = Depends(current_user)) -> dict:
-    return _user_body(user)
+def me(user: AuthUser = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return _user_body(db, user)
 
 
-@router.delete("/me", dependencies=[Depends(require_allowed_origin)])
-def delete_me(
-    response: Response,
+@router.patch("/me", dependencies=[Depends(require_allowed_origin)])
+def update_me(
+    body: ProfileUpdateIn,
     user: AuthUser = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    """Updates display_name and/or avatar_url. Send avatar_url: null to remove the photo."""
+    fields = {key: getattr(body, key) for key in body.model_fields_set}
+    if "display_name" in fields and fields["display_name"] is None:
+        raise AppError("Enter a name.", fields={"display_name": "Enter a name."})
+    try:
+        auth.update_profile(db, user.id, fields)
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+    db.commit()
+    return _user_body(db, user)
+
+
+@router.post(
+    "/change-password",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("change_password", 5, 300))],
+)
+def change_password(
+    body: ChangePasswordIn,
+    request: Request,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        auth.change_password(
+            db,
+            user.id,
+            body.current_password,
+            body.new_password,
+            keep_session_token=request.cookies.get(get_settings().session_cookie_name),
+        )
+    except ValueError as exc:
+        raise AppError(str(exc), fields={"new_password": str(exc)}) from exc
+    db.commit()
+    return {"ok": True}
+
+
+def _delete_account(body: DeleteAccountIn | None, response: Response, user: AuthUser, db: Session) -> dict:
+    body = body or DeleteAccountIn()
+    auth.confirm_account_deletion(db, user.id, body.password, body.confirm_email)
     ledger_writes.delete_user_account(db, user.id)
     db.commit()
     clear_session_cookie(response)
     return {"ok": True}
+
+
+@router.delete(
+    "/me",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("delete_account", 5, 300))],
+)
+def delete_me(
+    response: Response,
+    body: DeleteAccountIn | None = None,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _delete_account(body, response, user, db)
+
+
+@router.post(
+    "/delete-account",
+    dependencies=[Depends(require_allowed_origin), Depends(rate_limit("delete_account", 5, 300))],
+)
+def delete_account(
+    response: Response,
+    body: DeleteAccountIn | None = None,
+    user: AuthUser = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Same as DELETE /auth/me, for clients that cannot send a body with DELETE."""
+    return _delete_account(body, response, user, db)
 
 
 @router.post("/tokens", status_code=201, dependencies=[Depends(require_allowed_origin)])

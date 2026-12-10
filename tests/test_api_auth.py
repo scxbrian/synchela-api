@@ -114,8 +114,19 @@ def test_a_malformed_login_is_a_validation_error(make_client):
 
 
 # ---- the origin check (CSRF) -------------------------------------------------------------
-def test_production_refuses_a_login_with_no_origin(make_client, user):
-    response = login(make_client(PRODUCTION, base_url="https://testserver"))
+def test_production_accepts_a_native_login_with_no_origin_and_no_cookie(make_client, user):
+    """The mobile app sends neither; this is where it gets its bearer token."""
+    response = make_client(PRODUCTION, base_url="https://testserver").post(
+        "/api/auth/login", json={"email": EMAIL, "password": PASSWORD, "device_name": "Pixel 8"}
+    )
+    assert response.status_code == 200
+    assert response.json()["token"]
+
+
+def test_production_refuses_a_login_with_cookies_but_no_origin(make_client, user):
+    client = make_client(PRODUCTION, base_url="https://testserver")
+    client.cookies.set("anything", "1")
+    response = login(client)
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "origin_not_allowed"
 

@@ -13,7 +13,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from app.core import security
-from app.core.errors import TooManyRequests, Unauthorized
+from app.core.errors import TooManyRequests, Unauthorized, WrongPassword
 from app.services import chart
 
 SESSION_IDLE = timedelta(minutes=15)  # signed out after this long without use
@@ -50,6 +50,94 @@ def create_user(db: Any, email: str, display_name: str, password: str) -> UUID:
     ).scalar_one()
     chart.seed_default_categories(db, user_id)
     return user_id
+
+AVATAR_MAX_CHARS = 200_000
+
+
+def get_profile(db: Any, user_id: UUID) -> dict[str, Any]:
+    """The user object every auth response returns."""
+    row = db.execute(
+        text(
+            "SELECT id, email, display_name, avatar_url, password_hash IS NOT NULL AS has_password"
+            " FROM users WHERE id = :u"
+        ),
+        {"u": user_id},
+    ).one()
+    return {
+        "id": str(row.id),
+        "email": row.email,
+        "display_name": row.display_name,
+        "avatar_url": row.avatar_url,
+        "has_password": bool(row.has_password),
+    }
+
+
+def update_profile(db: Any, user_id: UUID, fields: dict[str, Any]) -> None:
+    """Applies only the keys present in `fields`: display_name and/or avatar_url (None removes it)."""
+    sets: list[str] = []
+    params: dict[str, Any] = {"u": user_id}
+    if "display_name" in fields:
+        name = (fields["display_name"] or "").strip()
+        if not name:
+            raise ValueError("Enter a name.")
+        sets.append("display_name = :n")
+        params["n"] = name
+    if "avatar_url" in fields:
+        url = fields["avatar_url"]
+        if url is not None:
+            url = url.strip()
+            if not url.startswith(("data:image/", "https://")):
+                raise ValueError("The photo must be an image.")
+            if len(url) > AVATAR_MAX_CHARS:
+                raise ValueError("That photo is too large. Choose a smaller one.")
+        sets.append("avatar_url = :a")
+        params["a"] = url or None
+    if sets:
+        db.execute(text(f"UPDATE users SET {', '.join(sets)} WHERE id = :u"), params)
+
+
+def change_password(
+    db: Any, user_id: UUID, current_password: str, new_password: str, keep_session_token: str | None
+) -> None:
+    """Verifies the current password, stores the new one, and signs out every other browser.
+
+    Accounts created through Google have no password; they cannot set one here, because a
+    stolen session would otherwise be enough to take the account over. Device tokens are
+    left alone: they are listed and revoked separately.
+    """
+    row = db.execute(text("SELECT email, password_hash FROM users WHERE id = :u"), {"u": user_id}).one()
+    if row.password_hash is None:
+        raise ValueError("This account signs in with Google and has no password to change.")
+    if not security.verify_password(row.password_hash, current_password):
+        raise WrongPassword("Your current password is incorrect.")
+    security.validate_password(new_password, row.email)
+    db.execute(
+        text("UPDATE users SET password_hash = :h WHERE id = :u"),
+        {"h": security.hash_password(new_password), "u": user_id},
+    )
+    keep_hash = security.hash_token(keep_session_token) if keep_session_token else ""
+    db.execute(
+        text(
+            "UPDATE sessions SET revoked_at = now()"
+            " WHERE user_id = :u AND revoked_at IS NULL AND token_hash <> :k"
+        ),
+        {"u": user_id, "k": keep_hash},
+    )
+
+
+def confirm_account_deletion(db: Any, user_id: UUID, password: str | None, confirm_email: str | None) -> None:
+    """Proves the person, not only their token, wants the account gone.
+
+    Password accounts must give the password. Google-only accounts must type their email.
+    """
+    row = db.execute(text("SELECT email, password_hash FROM users WHERE id = :u"), {"u": user_id}).one()
+    if row.password_hash is not None:
+        if not password or not security.verify_password(row.password_hash, password):
+            raise WrongPassword("Your password is incorrect.")
+        return
+    if not confirm_email or normalise_email(confirm_email) != normalise_email(row.email):
+        raise WrongPassword("Type this account's email address to confirm.")
+
 
 def revoke_all_sessions(db: Any, user_id: UUID) -> int:
     result = db.execute(

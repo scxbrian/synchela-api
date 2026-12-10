@@ -91,7 +91,20 @@ def create_manual_transaction(
     to_account_id: UUID | None = None,
     fee_minor: int = 0,
     note: str | None = None,
+    client_key: str | None = None,
 ) -> dict[str, Any]:
+    """Posts a manual entry. With `client_key`, a replay returns the first result unchanged.
+
+    The key is stored as `external_ref` with a `client:` prefix, so it can never collide with
+    a provider receipt code (M-Pesa, bank) that SMS and statement intake store in the same
+    per-user unique column.
+    """
+    external_ref = f"client:{client_key}" if client_key else None
+    if external_ref is not None:
+        existing = _find_by_external_ref(db, user_id, external_ref)
+        if existing is not None:
+            return {**_load_transaction_dict(db, user_id, existing), "replayed": True}
+
     clean_title = title.strip()
     if not clean_title:
         raise LedgerWriteError("Title is required.")
@@ -157,11 +170,17 @@ def create_manual_transaction(
     clean_note = note.strip() if note and note.strip() else None
     tx_id = db.execute(
         text(
-            "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source)"
-            " VALUES (:u, :at, :k, :t, :n, 'manual') RETURNING id"
+            "INSERT INTO transactions (user_id, occurred_at, kind, title, note, source, external_ref)"
+            " VALUES (:u, :at, :k, :t, :n, 'manual', :r)"
+            " ON CONFLICT (user_id, external_ref) WHERE external_ref IS NOT NULL DO NOTHING"
+            " RETURNING id"
         ),
-        {"u": user_id, "at": occurred_at, "k": kind, "t": clean_title, "n": clean_note},
-    ).scalar_one()
+        {"u": user_id, "at": occurred_at, "k": kind, "t": clean_title, "n": clean_note, "r": external_ref},
+    ).scalar_one_or_none()
+    if tx_id is None:
+        # A concurrent request with the same key won the race between our check and insert.
+        existing = _find_by_external_ref(db, user_id, external_ref)
+        return {**_load_transaction_dict(db, user_id, existing), "replayed": True}
 
     db.execute(
         text("INSERT INTO entries (user_id, transaction_id, ledger_account_id, amount_minor) VALUES (:u, :t, :a, :m)"),
@@ -170,11 +189,30 @@ def create_manual_transaction(
     return _load_transaction_dict(db, user_id, tx_id)
 
 
+def _find_by_external_ref(db: Any, user_id: UUID, external_ref: str | None) -> UUID | None:
+    if external_ref is None:
+        return None
+    return db.execute(
+        text("SELECT id FROM transactions WHERE user_id = :u AND external_ref = :r"),
+        {"u": user_id, "r": external_ref},
+    ).scalar_one_or_none()
+
+
+def reset_ledger(db: Any, user_id: UUID, *, keep_structure: bool) -> None:
+    """Erases the user's transactions; without keep_structure, also wallets, categories,
+    rules, budgets and payroll, then seeds the default categories again."""
+    db.execute(
+        text("SELECT reset_user_ledger(:u, :k)"), {"u": user_id, "k": bool(keep_structure)}
+    )
+    if not keep_structure:
+        chart.seed_default_categories(db, user_id)
+
+
 def recategorise_transaction(
     db: Any,
     user_id: UUID,
     transaction_id: UUID,
-    new_category_id: UUID,
+    new_category_id: UUID | None,
     *,
     changed_by: str = "user",
 ) -> dict[str, Any]:
@@ -186,6 +224,10 @@ def recategorise_transaction(
         raise NotFoundError("Transaction not found.")
     if tx.kind not in ("expense", "income"):
         raise LedgerWriteError("Only expense and income transactions can be recategorised.")
+
+    if new_category_id is None:  # clearing the category
+        fallback = chart.UNCATEGORISED if tx.kind == "expense" else chart.UNCATEGORISED_INCOME
+        new_category_id = chart.get_or_create_account(db, user_id, fallback, tx.kind)
 
     target_id, _, target_kind, target_archived = _fetch_account(db, user_id, new_category_id)
     if target_archived is not None:

@@ -33,8 +33,31 @@ def require_allowed_origin(request: Request) -> None:
     """
     if request.method in SAFE_METHODS:
         return
-    if _bearer_token(request) is not None:
+    settings = get_settings()
+    # A bearer request is exempt only when it carries no session cookie. If it has one,
+    # current_user authenticates by the cookie first, so the cookie is what a forged request
+    # would ride on, and the Origin check must still apply.
+    if _bearer_token(request) is not None and settings.session_cookie_name not in request.cookies:
         return
+    _check_origin(request)
+
+
+def require_allowed_origin_or_native(request: Request) -> None:
+    """For sign-in and sign-up, which is where a native app gets its token.
+
+    A native client sends neither an Origin header nor cookies. Every current browser attaches
+    Origin to a POST, so a request without one is not a browser form being forged, and
+    without a cookie there is no session to ride. Anything that looks like a browser still
+    goes through the normal Origin check.
+    """
+    if request.method in SAFE_METHODS:
+        return
+    if request.headers.get("origin") is None and not request.cookies:
+        return
+    _check_origin(request)
+
+
+def _check_origin(request: Request) -> None:
     settings = get_settings()
     allowed = settings.app_origin_list
     if not allowed and not settings.is_production:

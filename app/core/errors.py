@@ -35,6 +35,13 @@ class Forbidden(AppError):
     status_code, code = 403, "forbidden"
 
 
+class WrongPassword(AppError):
+    """A re-confirmation (password or email) was wrong. Deliberately not 401: clients treat
+    401 as "signed out" and would drop a session that is still perfectly valid."""
+
+    status_code, code = 403, "wrong_password"
+
+
 class Conflict(AppError):
     status_code, code = 409, "conflict"
 
