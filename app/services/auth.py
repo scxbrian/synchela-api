@@ -373,7 +373,14 @@ def create_api_token(db: Any, user_id: UUID, name: str, scope: str = "ingest") -
     """Returns the token. This is the only time it exists in readable form."""
     token = security.new_token(security.API_TOKEN_PREFIX)
     db.execute(
-        text("INSERT INTO api_tokens (user_id, name, token_hash, scope) VALUES (:u, :n, :h, :s)"),
+        # One row per (user, name), and signing out only marks a row revoked. Reusing a name
+        # (signing in again on the same phone) replaces the old token instead of failing on
+        # the unique constraint, which used to surface as a 500.
+        text(
+            "INSERT INTO api_tokens (user_id, name, token_hash, scope) VALUES (:u, :n, :h, :s)"
+            " ON CONFLICT (user_id, name) DO UPDATE SET token_hash = EXCLUDED.token_hash,"
+            " scope = EXCLUDED.scope, created_at = now(), last_used_at = NULL, revoked_at = NULL"
+        ),
         {"u": user_id, "n": name, "h": security.hash_token(token), "s": scope},
     )
     return token
