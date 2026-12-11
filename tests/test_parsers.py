@@ -85,3 +85,15 @@ def test_a_ziidi_withdrawal_and_its_mpesa_credit_share_one_reference(code):
 
 def test_the_stages_of_a_coop_deposit_share_one_reference():
     assert _providers_by_reference()["UCV8XB2LT8"] == ["coop", "coop"]
+
+def test_an_mshwari_transfer_keeps_the_mshwari_balance_too():
+    """Both balances are in the message; dropping M-Shwari's left that wallet unanchored."""
+    body = (
+        "SKS1234567 Confirmed.Ksh500.00 transferred to M-Shwari account on 28/11/26 at 10:15 PM."
+        " M-PESA balance is Ksh1,000.00 .New M-Shwari saving account balance is Ksh2,500.00."
+        " Transaction cost Ksh.0.00."
+    )
+    result = parse_message("MPESA", body, datetime(2026, 11, 28, tzinfo=UTC))
+    assert isinstance(result, Parsed), result
+    assert result.balance_after_minor == 100_000
+    assert result.side_balances == {"mshwari": 250_000}

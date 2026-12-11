@@ -53,7 +53,7 @@ def _scale_minor(monthly_minor: int, granularity: str, anchor: date) -> int:
         scaled = val / Decimal(days_in_month)
     else:
         scaled = val
-    return int(scaled.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return int(scaled.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 def _resolve_budget_period(
@@ -66,7 +66,7 @@ def _resolve_budget_period(
     if granularity == "week":
         week_start = anchor - timedelta(days=anchor.weekday())
         week_end = week_start + timedelta(days=6)
-        return Period(week_start, week_end), f"{week_start.isoformat()} – {week_end.isoformat()}"
+        return Period(week_start, week_end), f"{week_start.isoformat()} – {week_end.isoformat()}"  # noqa: RUF001 (a label, the dash is meant)
     if granularity == "year":
         return Period(date(anchor.year, 1, 1), date(anchor.year, 12, 31)), str(anchor.year)
     if month:

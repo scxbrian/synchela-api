@@ -285,7 +285,7 @@ def _extract_tables_by_word_coords(pdf) -> list[list[list[str]]]:
                     num_cols = {"Money Out", "Money In", "Amount", "Balance"}
                     edges: list[float] = [0.0]
                     for ai in range(1, len(anchors)):
-                        prev_name, prev_x0, prev_x1 = anchors[ai - 1]
+                        prev_name, _prev_x0, prev_x1 = anchors[ai - 1]
                         cur_name, cur_x0, _ = anchors[ai]
                         if cur_name in num_cols and prev_name not in num_cols:
                             edges.append(cur_x0 - 10.0)

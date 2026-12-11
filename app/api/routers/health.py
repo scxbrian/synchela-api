@@ -11,8 +11,14 @@ router = APIRouter(tags=["health"])
 
 @router.get("/health")
 def health() -> dict[str, str]:
-    """Liveness: the process is up. Touches nothing else, so it can never hang."""
-    return {"status": "ok"}
+    """Liveness: the process is up. Touches nothing else, so it can never hang.
+
+    `sms_parser` lets the app know when the server reads messages better than when they were
+    first sent, so it can send those again (the server keeps no message text to re-read).
+    """
+    from app.services.intake import PARSER_VERSION
+
+    return {"status": "ok", "sms_parser": PARSER_VERSION}
 
 
 @router.get("/ready")

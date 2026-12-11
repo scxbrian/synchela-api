@@ -21,7 +21,7 @@ from app.parsers.common import normalise
 from app.services.posting import NeedsReview, Plan, build_plan
 from app.services.reconcile import sync_provider_from_latest_message
 
-PARSER_VERSION = "1"  # bump when parser behaviour changes, so old messages can be re-read
+PARSER_VERSION = "2"  # bump when parser behaviour changes, so old messages can be re-read
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,30 @@ def _store_message(db, user_id, sender, body, digest, received_at, status, reaso
             "purge": purge_now,
         },
     ).scalar_one_or_none()
+
+
+def _anchor_balances(db, user_id: UUID, parsed: Parsed) -> None:
+    """Every wallet this message states a balance for ends up at the newest stated balance."""
+    if parsed.balance_after_minor is not None:
+        sync_provider_from_latest_message(db, user_id, parsed.provider)
+    for provider in parsed.side_balances or {}:
+        sync_provider_from_latest_message(db, user_id, provider)
+
+
+def _learn_side_balances(db, user_id: UUID, digest: str, received_at: datetime, parsed: Parsed) -> None:
+    """Adds `side_balances` to a stored message that lacks them, then anchors those wallets."""
+    updated = db.execute(
+        text(
+            "UPDATE source_messages SET parsed = parsed || jsonb_build_object('side_balances', CAST(:sb AS jsonb))"
+            " WHERE user_id = :u AND body_sha256 = :h AND received_at = :at"
+            "   AND parse_status = 'parsed' AND jsonb_typeof(parsed->'side_balances') IS DISTINCT FROM 'object'"
+            " RETURNING id"
+        ),
+        {"sb": _json(parsed.side_balances), "u": user_id, "h": digest, "at": received_at},
+    ).scalar_one_or_none()
+    if updated is not None:
+        for provider in parsed.side_balances:
+            sync_provider_from_latest_message(db, user_id, provider)
 
 
 def _flag_for_review(db, message_id: UUID, reason: str) -> None:
@@ -144,7 +168,11 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
 
     message_id = _store_message(db, user_id, sender, body, digest, received_at, status, reason, parsed)
     if message_id is None:
-        return Outcome("duplicate")  # the same message again, e.g. a forwarder retry
+        # The same message again, e.g. a forwarder retry. It may carry a balance the first read
+        # missed (an older parser): the stored text is gone by now, so this is the only chance.
+        if parsed is not None and parsed.side_balances:
+            _learn_side_balances(db, user_id, digest, received_at, parsed)
+        return Outcome("duplicate")
 
     if parsed is None:
         return Outcome(status, message_id=message_id, reason=reason)
@@ -158,8 +186,7 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
     transaction_id, created = _post(db, user_id, parsed, plan)
     if created:
         _link(db, message_id, transaction_id)
-        if parsed.balance_after_minor is not None:
-            sync_provider_from_latest_message(db, user_id, parsed.provider)
+        _anchor_balances(db, user_id, parsed)
         return Outcome("created", transaction_id, message_id)
 
     # Another message already described this event. If it means the same thing, this one is
@@ -167,8 +194,7 @@ def ingest_sms(db: Any, user_id: UUID, sender: str, body: str, received_at: date
     # ledger is append-only, so we never silently rewrite what is already posted.
     if _existing_totals(db, transaction_id) == plan.totals():
         _link(db, message_id, transaction_id)
-        if parsed.balance_after_minor is not None:
-            sync_provider_from_latest_message(db, user_id, parsed.provider)
+        _anchor_balances(db, user_id, parsed)
         return Outcome("merged", transaction_id, message_id)
 
     _flag_for_review(db, message_id, "conflicts_with_existing_transaction")

@@ -60,6 +60,8 @@ _INSUFFICIENT = re.compile(r"^Insufficient funds in your M-PESA account")
 
 def _build(kind: str, m: re.Match, **extra) -> Parsed:
     groups = m.groupdict()
+    if groups.get("mshwari_bal"):
+        extra.setdefault("side_balances", {"mshwari": to_minor(groups["mshwari_bal"])})
     return Parsed(
         kind=kind,
         provider="mpesa",

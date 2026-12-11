@@ -20,6 +20,9 @@ class Parsed:
     counterparty_ref: str | None = None  # paybill account, till number, masked phone
     account_suffix: str | None = None  # last digits of an account, never the whole number
     date_from_message: bool = True  # False: the message had no date, so occurred_at = SMS arrival
+    # Balances the message reports for OTHER wallets, by provider: an M-Shwari transfer states
+    # both the M-PESA and the M-Shwari balance. Anchors those wallets like balance_after_minor.
+    side_balances: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)

@@ -147,17 +147,21 @@ def sync_provider_from_latest_message(db: Any, user_id: UUID, provider: str) -> 
     if provider not in chart.PROVIDER_ACCOUNTS:
         return None
 
+    # The balance for `provider` is either the message's own (its provider) or one it states
+    # for another wallet (side_balances: an M-Shwari transfer reports M-Shwari's balance too).
     latest = db.execute(
         text(
             "SELECT m.id, m.transaction_id, m.received_at,"
             "       COALESCE((m.parsed->>'occurred_at')::timestamptz, m.received_at) AS event_at,"
-            "       (m.parsed->>'balance_after_minor')::bigint AS reported_minor"
+            "       COALESCE("
+            "         CASE WHEN m.parsed->>'provider' = :p THEN (m.parsed->>'balance_after_minor')::bigint END,"
+            "         (m.parsed->'side_balances'->>:p)::bigint"
+            "       ) AS reported_minor"
             " FROM source_messages m"
             " WHERE m.user_id = :u"
             "   AND m.parse_status = 'parsed'"
-            "   AND m.parsed->>'provider' = :p"
-            "   AND m.parsed ? 'balance_after_minor'"
-            "   AND m.parsed->>'balance_after_minor' IS NOT NULL"
+            "   AND ((m.parsed->>'provider' = :p AND m.parsed->>'balance_after_minor' IS NOT NULL)"
+            "        OR m.parsed->'side_balances'->>:p IS NOT NULL)"
             " ORDER BY COALESCE((m.parsed->>'occurred_at')::timestamptz, m.received_at) DESC,"
             "          m.received_at DESC, m.created_at DESC"
             " LIMIT 1"
@@ -228,6 +232,10 @@ def sync_all_from_latest_messages(db: Any, user_id: UUID) -> dict[str, UUID]:
             " WHERE user_id = :u AND parse_status = 'parsed'"
             "   AND parsed ? 'balance_after_minor'"
             "   AND parsed->>'balance_after_minor' IS NOT NULL"
+            " UNION"
+            " SELECT DISTINCT jsonb_object_keys(parsed->'side_balances') FROM source_messages"
+            " WHERE user_id = :u AND parse_status = 'parsed'"
+            "   AND jsonb_typeof(parsed->'side_balances') = 'object'"
         ),
         {"u": user_id},
     ).scalars().all()

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 
 def _round_minor(val: Decimal) -> int:
-    return int(val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return int(val.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 @dataclass(frozen=True)
@@ -135,7 +135,7 @@ def calculate_kenya_payroll(
         (10**15, Decimal("0.35")),
     ]
     rem = taxable
-    gross_tax_dec = Decimal("0")
+    gross_tax_dec = Decimal(0)
     for width, rate in bands:
         if rem <= 0:
             break

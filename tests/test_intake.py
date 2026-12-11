@@ -286,3 +286,41 @@ def test_a_look_alike_sender_is_not_trusted_either(db, user):
     body = case("MPESA", "UKC8X1QHD3").body
     out = ingest_sms(db, user, "MPESA-OFFERS", body, datetime(2026, 11, 12, 9, 34, tzinfo=UTC))
     assert out.status == "discarded" and count(db, user, "transactions") == 0
+
+MSHWARI_IN = (
+    "SKS1234567 Confirmed.Ksh500.00 transferred to M-Shwari account on 28/11/26 at 10:15 PM."
+    " M-PESA balance is Ksh1,000.00 .New M-Shwari saving account balance is Ksh2,500.00."
+    " Transaction cost Ksh.0.00."
+)
+
+
+def test_mshwari_ends_at_the_balance_its_newest_message_states(db):
+    user = make_user(db, "mshwari@example.com")
+    out = ingest_sms(db, user, "MPESA", MSHWARI_IN, datetime(2026, 11, 28, 19, 15, 5, tzinfo=UTC))
+    assert out.status == "created"
+    assert balances(db, user)["M-Shwari"] == 250_000
+    assert balances(db, user)["M-Pesa"] == 100_000
+
+
+def test_a_resent_message_teaches_an_older_row_its_mshwari_balance(db, monkeypatch):
+    """Rows stored by the old parser have no side_balances and no text left to re-read."""
+    import dataclasses
+
+    from app.services import intake
+
+    user = make_user(db, "mshwari-old@example.com")
+    at = datetime(2026, 11, 28, 19, 15, 5, tzinfo=UTC)
+    real_parse = intake.parse_message
+
+    def old_parser(*args):
+        result = real_parse(*args)
+        return dataclasses.replace(result, side_balances=None)
+
+    monkeypatch.setattr(intake, "parse_message", old_parser)
+    ingest_sms(db, user, "MPESA", MSHWARI_IN, at)
+    assert balances(db, user)["M-Shwari"] == 50_000  # only the transfer: unanchored
+
+    monkeypatch.setattr(intake, "parse_message", real_parse)
+    again = ingest_sms(db, user, "MPESA", MSHWARI_IN, at)
+    assert again.status == "duplicate"
+    assert balances(db, user)["M-Shwari"] == 250_000
