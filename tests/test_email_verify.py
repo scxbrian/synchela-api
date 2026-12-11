@@ -59,7 +59,7 @@ def test_sign_up_sends_a_code_and_the_code_verifies(api_client: TestClient):
 
     wrong = api_client.post("/api/auth/email/verify", headers=headers, json={"code": "000000" if api_client.sent[0] != "000000" else "111111"})
     assert wrong.status_code == 400
-    assert "4 tries left" in wrong.json()["detail"] or "tries left" in str(wrong.json())
+    assert "4 tries left" in str(wrong.json())
 
     ok = api_client.post("/api/auth/email/verify", headers=headers, json={"code": api_client.sent[0]})
     assert ok.status_code == 200, ok.text

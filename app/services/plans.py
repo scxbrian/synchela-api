@@ -402,7 +402,7 @@ def offer_report(db: Any) -> dict[str, Any]:
     rows = db.execute(
         text(
             "SELECT id, label, price_minor, spots_total, starts_at, ends_at, active, stopped_at"
-            " FROM lifetime_offers ORDER BY created_at DESC LIMIT 20"
+            " FROM lifetime_offers ORDER BY created_at DESC, (stopped_at IS NULL) DESC LIMIT 20"
         )
     ).all()
     offers = []

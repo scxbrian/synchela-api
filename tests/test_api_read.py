@@ -36,7 +36,7 @@ def test_the_overview_has_exactly_the_contract_shape(signed_in):
     body = response.json()
     assert set(body) == {"granularity", "anchor_date", "month", "period", "previous_period",
                          "total_balance_minor", "total_saved_minor", "accounts",
-                         "summary", "recent_transactions"}
+                         "summary", "recent_transactions", "payroll"}
     assert body["month"] == "2026-11"  # defaults to the current month in Nairobi
     assert body["granularity"] == "month" and body["anchor_date"] == "2026-11-15"
     assert set(body["summary"]) == {"income_minor", "expenses_minor", "saved_minor", "fees_minor", "previous"}

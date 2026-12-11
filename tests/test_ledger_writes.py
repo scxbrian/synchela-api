@@ -107,7 +107,7 @@ def test_manual_income_and_transfer(db, user, mpesa, coop):
 
 
 def test_manual_transaction_rejects_invalid_inputs_and_foreign_accounts(db, user, mpesa):
-    other = auth.create_user(db, "other@example.com", "Other", "another-very-strong-password-42")
+    other = auth.create_user(db, "other@example.com", "Other", "a-different-strong-passphrase-42")
     other_mpesa = chart.provider_account(db, other, "mpesa")
     dining = _account_id(db, user, "expense", "Food & Dining")
     salary = _account_id(db, user, "income", "Salary & Income")

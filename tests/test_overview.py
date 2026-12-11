@@ -166,7 +166,8 @@ def test_the_total_does_not_depend_on_which_month_is_shown(db, ledger):
     assert len(totals) == 1
 
 
-def test_archived_accounts_are_hidden_but_their_money_still_counts(db):
+def test_archived_accounts_are_hidden_and_leave_the_totals(db):
+    # Archiving is how a person removes an account they closed: it stops counting.
     u = make_user(db)
     live = make_account(db, u, "Bank", "asset", "bank")
     old = make_account(db, u, "Old savings", "asset", "savings", archived=True)
@@ -175,7 +176,7 @@ def test_archived_accounts_are_hidden_but_their_money_still_counts(db):
     out = build_overview(db, u, "2026-11", TODAY)
     assert [a["name"] for a in out["accounts"]] == ["Bank"]
     assert out["total_balance_minor"] == 100  # the live bank account
-    assert out["total_saved_minor"] == 900  # the archived savings account still counts
+    assert out["total_saved_minor"] == 0  # the archived savings account no longer counts
 
 
 # ---- recent activity ---------------------------------------------------------------------

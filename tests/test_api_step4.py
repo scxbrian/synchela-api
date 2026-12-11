@@ -157,7 +157,8 @@ def test_custom_account_token_lifecycle_and_self_service_account_delete(api_clie
     assert revoked.status_code == 200
 
     # Delete user account completely
-    deleted = api_client.delete("/api/auth/me")
+    # It asks for the password first (POST: the same as DELETE /auth/me, with a body).
+    deleted = api_client.post("/api/auth/delete-account", json={"password": "correct-horse-battery-staple-99"})
     assert deleted.status_code == 200
     assert deleted.json() == {"ok": True}
 
@@ -191,5 +192,5 @@ def test_sms_batch_ingests_each_message_and_answers_in_order(api_client: TestCli
     )
     assert res.status_code == 200, res.text
     statuses = [r["status"] for r in res.json()["results"]]
-    assert statuses == ["parsed", "duplicate", "discarded"]
+    assert statuses == ["created", "duplicate", "discarded"]
 

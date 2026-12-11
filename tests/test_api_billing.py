@@ -189,10 +189,10 @@ def test_another_users_payment_cannot_be_confirmed(make_client, client, session)
 
 # ---- onboarding --------------------------------------------------------------------------
 def test_onboarding_goal_and_completion_are_saved(client):
-    assert client.get("/api/auth/me").json()["user"]["onboarding"] == {"goal": None, "completed": False}
+    assert client.get("/api/auth/me").json()["user"]["onboarding"] == {"goal": None, "completed": False, "heard_from": None}
     client.patch("/api/auth/me", json={"onboarding_goal": "fees"})
     user = client.patch("/api/auth/me", json={"onboarding_completed": True}).json()["user"]
-    assert user["onboarding"] == {"goal": "fees", "completed": True}
+    assert user["onboarding"] == {"goal": "fees", "completed": True, "heard_from": None}
 
 
 # ---- lifetime offers ---------------------------------------------------------------------

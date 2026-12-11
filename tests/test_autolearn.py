@@ -86,5 +86,5 @@ def test_filing_one_payment_files_its_older_look_alikes(api_client: TestClient):
     by_name = {}
     for t in after:
         by_name.setdefault(t["title"], set()).add(t["category"])
-    assert by_name.get("MAMA MBOGA") == {"Food & Dining"}
-    assert "Food & Dining" not in by_name.get("SOMEONE ELSE", set())
+    assert by_name.get("Sent to MAMA MBOGA") == {"Food & Dining"}
+    assert "Food & Dining" not in by_name.get("Sent to SOMEONE ELSE", set())
