@@ -12,7 +12,7 @@ from app.api.deps import current_user, ingest_user, require_allowed_origin
 from app.core.db import get_db, get_sessionmaker
 from app.core.errors import AppError
 from app.core.ratelimit import rate_limit
-from app.schemas.ingest import SmsIn
+from app.schemas.ingest import SmsBatchIn, SmsIn
 from app.services import plans
 from app.services.auth import AuthUser
 from app.services.intake import ingest_sms
@@ -120,6 +120,32 @@ def ingest(body: SmsIn, user: AuthUser = Depends(ingest_user), db: Session = Dep
         "transaction_id": str(outcome.transaction_id) if outcome.transaction_id else None,
         "reason": outcome.reason,
     }
+
+
+@router.post("/ingest/sms/batch", dependencies=[Depends(rate_limit("ingest_sms_batch", 30, 60))])
+def ingest_batch(body: SmsBatchIn, user: AuthUser = Depends(ingest_user), db: Session = Depends(get_db)) -> dict:
+    """Ingests each message on its own savepoint, so one bad message never loses the rest.
+
+    Answers one result per message, in the order sent. "error" means that message failed on
+    the server; the others in the batch are kept either way.
+    """
+    results = []
+    for message in body.messages:
+        try:
+            with db.begin_nested():
+                outcome = ingest_sms(db, user.id, message.sender, message.body, message.received_at)
+            results.append(
+                {
+                    "status": outcome.status,
+                    "transaction_id": str(outcome.transaction_id) if outcome.transaction_id else None,
+                    "reason": outcome.reason,
+                }
+            )
+        except Exception:
+            logger.exception("SMS in a batch failed to ingest")
+            results.append({"status": "error", "transaction_id": None, "reason": "server_error"})
+    db.commit()
+    return {"results": results}
 
 
 @router.get("/import/providers")

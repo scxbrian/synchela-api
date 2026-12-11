@@ -163,3 +163,33 @@ def test_custom_account_token_lifecycle_and_self_service_account_delete(api_clie
 
     # Session is immediately invalid after account purge
     assert api_client.get("/api/auth/me").status_code == 401
+
+def test_sms_batch_ingests_each_message_and_answers_in_order(api_client: TestClient):
+    reg = api_client.post(
+        "/api/auth/register",
+        json={
+            "email": "batch@devboma.co.ke",
+            "display_name": "Batch User",
+            "password": "correct-horse-battery-staple-99",
+            "device_name": "Pixel Test",
+        },
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+    sent = {
+        "sender": "MPESA",
+        "body": (
+            "SKS7654321 Confirmed. Ksh700.00 sent to JOHN DOE 0712345679"
+            " on 27/11/26 at 9:15 AM. New M-PESA balance is Ksh9,300.00."
+            " Transaction cost, Ksh13.00."
+        ),
+        "received_at": "2026-11-27T09:15:05+03:00",
+    }
+    res = api_client.post(
+        "/api/ingest/sms/batch",
+        headers=headers,
+        json={"messages": [sent, sent, {"sender": "Mum", "body": "Call me", "received_at": "2026-11-27T10:00:00+03:00"}]},
+    )
+    assert res.status_code == 200, res.text
+    statuses = [r["status"] for r in res.json()["results"]]
+    assert statuses == ["parsed", "duplicate", "discarded"]
+

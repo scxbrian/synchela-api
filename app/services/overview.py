@@ -102,6 +102,8 @@ def _accounts(db: Any, user_id: UUID, today: date) -> tuple[list[dict], int, int
     liquid_total = 0
     saved_total = 0
     for r in rows:
+        if r.archived:
+            continue  # removed by the person (closed, or never theirs): out of the totals too
         bal = int(r.balance)
         sub = (r.subtype or "").lower()
         if r.kind == "liability":

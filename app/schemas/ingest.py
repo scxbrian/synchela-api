@@ -17,3 +17,12 @@ class SmsIn(BaseModel):
         if value > datetime.now(UTC) + timedelta(days=1):
             raise ValueError("received_at is in the future; check the phone's clock.")
         return value
+
+class SmsBatchIn(BaseModel):
+    """Many SMS at once: how the app sends the messages already on the phone (the backfill).
+
+    One request per message would take over an hour for years of M-PESA history under the
+    per-request rate limit; 100 per request keeps it to minutes.
+    """
+
+    messages: list[SmsIn] = Field(min_length=1, max_length=100)

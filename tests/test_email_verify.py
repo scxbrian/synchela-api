@@ -91,3 +91,31 @@ def test_google_sign_in_takes_over_an_unverified_password_account(api_client: Te
     assert profile["has_password"] is False  # the squatter's password is gone
     assert profile["email_verified"] is True
     assert api_client.get("/api/auth/me", headers=headers).status_code == 401  # and their device is signed out
+
+
+def test_an_account_from_before_verification_keeps_its_password_on_google_sign_in(api_client: TestClient, session):
+    """0016: password accounts made before verification shipped were never asked, so they count
+    as verified and a Google sign-in must not remove their password."""
+    import importlib.util
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    from app.services import auth
+
+    path = Path(__file__).resolve().parent.parent / "migrations" / "versions" / "0016_grandfather_verified_emails.py"
+    spec = importlib.util.spec_from_file_location("grandfather_0016", path)
+    grandfather = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(grandfather)
+    _, headers = _register(api_client, "early@example.com")
+    session.execute(
+        text("UPDATE users SET created_at = TIMESTAMPTZ '2026-12-01T09:00:00+03:00' WHERE email = 'early@example.com'")
+    )
+    for statement in grandfather.UPGRADE:
+        session.execute(text(statement))
+
+    user = auth.get_or_create_oauth_user(session, "google", "google-sub-2", "early@example.com", "Early Owner")
+    session.commit()
+    profile = auth.get_profile(session, user.id)
+    assert profile["has_password"] is True
+    assert api_client.get("/api/auth/me", headers=headers).status_code == 200
