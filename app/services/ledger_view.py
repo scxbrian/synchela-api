@@ -190,7 +190,7 @@ def list_transactions(
     total = db.execute(text(f"SELECT count(*) FROM transactions t WHERE {where}"), params).scalar_one()
     heads = db.execute(
         text(
-            "SELECT t.id, t.occurred_on, t.kind, t.title, t.source FROM transactions t"
+            "SELECT t.id, t.occurred_on, t.occurred_at, t.kind, t.title, t.source FROM transactions t"
             f" WHERE {where} ORDER BY t.occurred_at DESC, t.created_at DESC, t.id DESC"
             " LIMIT :limit OFFSET :offset"
         ),
@@ -213,6 +213,8 @@ def list_transactions(
         {
             "id": str(h.id),
             "occurred_on": h.occurred_on.isoformat(),
+            # The exact moment, so a client can keep a day's entries in time order.
+            "occurred_at": h.occurred_at.isoformat() if h.occurred_at else None,
             "kind": h.kind,
             "title": h.title,
             **describe(h.kind, entries_by_tx.get(h.id, [])),

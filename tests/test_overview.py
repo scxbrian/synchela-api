@@ -193,7 +193,7 @@ def test_recent_rows_have_the_contract_shape(db, ledger):
     assert transfer["category"] is None and transfer["amount_minor"] == 1_000_000
     salary = next(t for t in recent if t["kind"] == "income")
     assert salary["category"] == "Salary" and salary["account"]["name"] == "Bank" and salary["amount_minor"] == 6_500_000
-    assert set(salary) == {"id", "occurred_on", "kind", "title", "amount_minor", "fee_minor", "category",
+    assert set(salary) == {"id", "occurred_on", "occurred_at", "kind", "title", "amount_minor", "fee_minor", "category",
                            "account", "to_account", "source"}
 
 
