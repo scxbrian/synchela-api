@@ -24,7 +24,7 @@ WEEKLY_PRICE_MINOR = 7_500  # KES 75
 PRICES_MINOR: dict[str, int] = {
     "weekly": WEEKLY_PRICE_MINOR,
     "yearly": 300_000,  # KES 3,000
-    "lifetime": 1_050_000,  # default price for a new lifetime offer (KES 10,500)
+    "lifetime": 1_500_000,  # default price for a new lifetime offer (KES 15,000)
 }
 # Lifetime is never on open sale: only through an active offer (see lifetime_offers).
 # A started checkout holds its spot this long, so the last spots cannot be oversold.
@@ -315,6 +315,15 @@ def public_offer(db: Any) -> dict[str, Any] | None:
         "sold_out": left == 0,
         "ends_at": offer.ends_at.isoformat() if offer.ends_at else None,
     }
+
+
+def public_prices(db: Any) -> dict[str, Any]:
+    """For the public website: the plans on sale right now, with no account needed.
+
+    The one-time plan is listed only while a lifetime offer is running and not sold out.
+    """
+    offer = public_offer(db)
+    return {"prices": _prices(offer), "offer": offer}
 
 
 def _prices(offer: dict[str, Any] | None) -> list[dict[str, Any]]:

@@ -29,6 +29,12 @@ class CheckoutIn(BaseModel):
     phone: str | None = Field(default=None, pattern=r"^\+?254\d{9}$|^0\d{9}$")
 
 
+@router.get("/prices", dependencies=[Depends(rate_limit("billing_prices", 60, 60))])
+def get_prices(db: Session = Depends(get_db)) -> dict:
+    """Public: what the website's pricing section shows. No sign-in needed."""
+    return plans.public_prices(db)
+
+
 @router.get("/plan")
 def get_plan(user: AuthUser = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     return plans.plan_summary(db, user.id)

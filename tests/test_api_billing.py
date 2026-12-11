@@ -305,3 +305,17 @@ def test_the_source_report_counts_signups_and_payers(client, session, user, caps
     ai_line = next(line for line in out.splitlines() if line.startswith("ai "))
     assert ai_line.split()[1:4] == ["1", "50%", "1"]  # 1 signup, 50% share, 1 paid
     assert "claude" in out
+
+
+# ---- the public price list (the website) -------------------------------------------------
+def test_the_public_price_list_needs_no_sign_in_and_hides_forever_without_an_offer(make_client):
+    body = make_client().get("/api/billing/prices").json()
+    assert {p["plan"]: p["amount_minor"] for p in body["prices"]} == {"weekly": 7_500, "yearly": 300_000}
+    assert body["offer"] is None
+
+
+def test_the_public_price_list_shows_forever_while_an_offer_runs(make_client, session):
+    plans.start_offer(session, label="Founding member", spots=50)
+    body = make_client().get("/api/billing/prices").json()
+    assert {p["plan"]: p["amount_minor"] for p in body["prices"]}["lifetime"] == 1_500_000  # KES 15,000 by default
+    assert body["offer"]["spots_left"] == 50

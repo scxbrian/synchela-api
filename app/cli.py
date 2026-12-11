@@ -6,7 +6,7 @@
 Pro Forever is sold only during a lifetime offer (a "Founding member" run, or any promo):
 
     python -m app.cli lifetime-offer status
-    python -m app.cli lifetime-offer start --label "Founding member" --spots 500 [--price 10500] [--days 90 | --until 2027-03-31]
+    python -m app.cli lifetime-offer start --label "Founding member" --spots 500 [--price 15000] [--days 90 | --until 2027-03-31]
     python -m app.cli lifetime-offer update --spots 300 [--label ...] [--price ...] [--until ... | --days ... | --no-end]
     python -m app.cli lifetime-offer stop
 
@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     start = offer_sub.add_parser("start", help="start a new offer (stops any running one)")
     start.add_argument("--label", default="Founding member")
     start.add_argument("--spots", type=int, required=True)
-    start.add_argument("--price", type=int, help="whole KES, default 10500")
+    start.add_argument("--price", type=int, help="whole KES, default 15000")
     start_end = start.add_mutually_exclusive_group()
     start_end.add_argument("--until", help="last day, YYYY-MM-DD (Nairobi)")
     start_end.add_argument("--days", type=int, help="runs this many days from now")
