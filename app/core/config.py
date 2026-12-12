@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     apple_redirect_uri: str = ""
     frontend_url: str = ""
 
+    # Shared with the Cloudflare Worker that serves the web app. Requests from the Worker carry
+    # it in X-Synchela-Proxy-Key with the visitor's real IP in X-Synchela-Client-IP; without
+    # it every web visitor would look like one of a few Cloudflare addresses to the rate
+    # limiter. Generate with: openssl rand -hex 32. Empty = the Worker's IP header is ignored.
+    proxy_secret: str = ""
+
     # Outgoing email (verification codes). Any SMTP provider; port 465 uses SSL, others STARTTLS.
     smtp_host: str = ""
     smtp_port: int = 587

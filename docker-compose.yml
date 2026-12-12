@@ -43,6 +43,15 @@ services:
       # would derive from the request is http:// and the wrong host behind the proxy,
       # which Google rejects as a redirect_uri mismatch.
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      # Outgoing email (sign-up and password-reset codes). In production the API refuses to
+      # send a code without SMTP_HOST, so leaving these out breaks both for real accounts.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      # Shared with the Cloudflare Worker, so the rate limiter sees each web visitor's own IP.
+      PROXY_SECRET: ${PROXY_SECRET:-}
       # Sample PDFs attached to "add my institution" requests. The code's default is /tmp,
       # which a container restart throws away, so point it at a real volume.
       PROVIDER_REQUESTS_DIR: /data/provider_requests
